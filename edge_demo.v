@@ -7,7 +7,7 @@ module edge_demo
 import base.errors
 
 // version matches v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // pinned_v_version matches .v-version.
 pub const pinned_v_version = '0.5.3'

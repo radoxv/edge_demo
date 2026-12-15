@@ -1,7 +1,7 @@
 Module {
 	name: 'edge_demo'
 	description: 'Reproducible end-to-end Radox Edge consumer unifying transactional outbox/inbox, MQTT 5.0 relay, CRDT peer sync, and deterministic telemetry pipeline'
-	version: '0.1.0'
+	version: '0.1.1'
 	license: 'MIT'
 	repo_url: 'https://github.com/radoxv/edge_demo'
 	dependencies: [
