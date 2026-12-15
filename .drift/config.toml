@@ -1,0 +1,15 @@
+drift = "0.3"
+kind = "config"
+
+[area]
+owner = "Lukasz Radkiewicz"
+events = ".build/events"
+
+[policy]
+pack = "core@1"
+approvers = ["Lukasz Radkiewicz"]
+proof = "verified"
+ignore = [
+  "examples/**", "tools/**", "scripts/**", "ci/**", "bridges/**", "drift_tests/**",
+  ".github/**", "docs/**", "tests/**", "profiles/**",
+]

@@ -1,0 +1,102 @@
+# vlint policy file (fail-closed: no hidden defaults in the CLI binary).
+version = 2
+
+[profile]
+gc_none = true
+v_version = "0.5.3"
+owned_string_slice_ctors = ["os.ls", "os.walk_ext", "os.read_lines"]
+vlib_c_symbols = []
+
+[paths]
+include = [
+	"*.v",
+	"outbox/**/*.v",
+	"relay/**/*.v",
+	"peers/**/*.v",
+	"pipeline/**/*.v",
+	"cmd/**/*.v",
+	"examples/**/*.v",
+]
+exclude = [".build/**", ".drift/**", ".drift-work/**", ".vendor/**", "tools/**", ".toolchain/**", "tests/**"]
+build_files = ["Makefile"]
+
+[baseline]
+path = ""
+
+[rules.build]
+build-comptime-guard-mismatch = "error"
+build-fast-math-fp-conflict = "error"
+build-os-suffix-hazard = "error"
+build-prod-fp-contract-hazard = "error"
+build-submodule-vlib-conflict = "error"
+build-vet-stdout-unchecked = "error"
+
+[rules.ffi]
+ffi-aligned-alloc-hazard = "error"
+ffi-c-flag-hazard = "error"
+ffi-c-fn-vlib-conflict = "error"
+ffi-const-align-abi = "error"
+ffi-div64-hi-unchecked = "error"
+ffi-float-cast-unchecked = "error"
+ffi-float-product-sign-bug = "warn"
+ffi-int-ptr-abi = "error"
+ffi-isa-header-hazard = "error"
+ffi-local-header-hazard = "error"
+ffi-tos-c-call-hazard = "error"
+ffi-win-macro-conflict = "error"
+ffi-win-proto-conflict = "error"
+
+[rules.memory]
+mem-anon-slice-arg-leak = "error"
+mem-append-uncapped-alloc = "error"
+mem-arena-protocol-hazard = "error"
+mem-arena-reset-uaf = "error"
+mem-borrowed-slice-uaf = "error"
+mem-builder-buf-leak = "error"
+mem-builder-str-leak = "warn"
+mem-bytestr-buf-leak = "error"
+mem-chained-array-alloc = "warn"
+mem-copy-zero-len-bug = "error"
+mem-direct-array-oob = "error"
+mem-double-map-perf = "warn"
+mem-elem-deep-free-uaf = "error"
+mem-error-return-leak = "error"
+mem-fixed-array-slice-leak = "error"
+mem-for-sorted-alloc = "warn"
+mem-generic-fixed-array-leak = "error"
+mem-interface-box-leak = "error"
+mem-io-break-hazard = "warn"
+mem-iterator-receiver-leak = "warn"
+mem-linear-slice-perf = "warn"
+mem-loop-alloc = "error"
+mem-loop-case-alloc = "warn"
+mem-loop-clone-alloc = "error"
+mem-loop-concat-alloc = "warn"
+mem-loop-defer-hazard = "error"
+mem-loop-invariant-alloc = "warn"
+mem-loop-runes-alloc = "warn"
+mem-map-keys-alloc = "error"
+mem-map-values-alloc = "warn"
+mem-narrow-result-leak = "warn"
+mem-noscan-generic-hazard = "error"
+mem-or-discard-codegen-bug = "error"
+mem-or-err-leak = "error"
+mem-posix-stat-leak = "warn"
+mem-push-free-uaf = "error"
+mem-range-affix-alloc = "error"
+mem-range-probe-alloc = "error"
+mem-range-result-leak = "error"
+mem-result-ierror-hazard = "error"
+mem-signed-add-overflow = "error"
+mem-slice-delete-zero-perf = "warn"
+mem-sort-join-alloc = "warn"
+mem-split-index-alloc = "warn"
+mem-string-bytes-alloc = "warn"
+mem-struct-ptr-eq-hazard = "error"
+mem-to-wide-buf-leak = "error"
+mem-typed-array-uaf = "error"
+mem-unsigned-add-overflow = "error"
+mem-unsigned-mul-overflow = "error"
+mem-vcalloc-unchecked = "error"
+mem-view-owner-free-uaf = "error"
+mem-vlib-log-leak = "error"

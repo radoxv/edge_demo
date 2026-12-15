@@ -1,0 +1,16 @@
+/dist/
+/.cache/
+*.exe
+*.o
+*.profraw
+.DS_Store
+
+.drift-work/
+.vendor/
+__pycache__/
+.drift-run.*/
+.build/
+.toolchain/
+*.tmp.c
+*.sarif
+.vlint-stage-*

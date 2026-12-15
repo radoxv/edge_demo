@@ -1,0 +1,66 @@
+drift = "0.3"
+id = "edge-e2e"
+intent = "Verify reproducible Radox Edge pipeline fail-closed profile loading, deterministic replay logical and window digest parity with offline oracle, quota saturation pre-commit zero-domain-mutation, Collector-down OTLP/HTTP isolation with redaction, and honest null energy_source reporting."
+
+[use]
+profile = "edge-demo-api@1"
+
+[scope]
+surface = "edge_demo.pipeline"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["edge_demo.v", "edge_demo_test.v", "pipeline/profile.v", "pipeline/telemetry_wire.v", "pipeline/pipeline.v", "pipeline/pipeline_test.v", "cmd/edge/main.v"]
+
+[cases.profile-missing-keys-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "profile_fail_closed"
+when.text_arg = "profile_name = \"partial\"\nstreams = 4\n"
+then.ok = false
+then.error_code = "260402"
+then.category = "invalid_input"
+
+[cases.deterministic-replay-identical-logical-and-window-digest]
+at = ["unit"]
+writes = []
+when.operation = "deterministic_replay_parity"
+when.int_input = 41
+when.int_limit = 120
+then.ok = true
+then.error_code = ""
+then.int_output = 120
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.quota-saturation-rejects-pre-commit-zero-extra-mutations]
+at = ["unit"]
+writes = []
+when.operation = "quota_saturation"
+when.int_input = 18
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.int_secondary = 8
+then.bool_output = true
+
+[cases.collector-down-does-not-block-domain-and-redacts-secrets]
+at = ["unit"]
+writes = []
+when.operation = "collector_down_redaction"
+when.text_arg = "DRIFT_SECRET_SENTINEL_88"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.honest-energy-source-null-when-sensor-unavailable]
+at = ["unit"]
+writes = []
+when.operation = "energy_probe_honest"
+then.ok = true
+then.error_code = ""
+then.bool_output = true

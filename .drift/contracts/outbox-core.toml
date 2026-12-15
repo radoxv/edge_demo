@@ -1,0 +1,104 @@
+drift = "0.3"
+id = "outbox-core"
+intent = "Verify transactional outbox unambiguous key encoding, canonical SHA-256 conflict detection, atomic concurrent quota exclusion, WAL record budget rejection, Adv-C3 full-max_receipts redelivery, single-inflight Delivery lifetime, stale-attempt zero-mutation confirmation, and Adv-C2 post-fence durability barrier reconciliation."
+
+[use]
+profile = "edge-demo-api@1"
+
+[scope]
+surface = "edge_demo.outbox"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["outbox/record.v", "outbox/stage.v", "outbox/inbox.v", "outbox/relay.v", "outbox/outbox_test.v"]
+
+[cases.composite-keys-unambiguous-and-bounded]
+at = ["unit"]
+writes = []
+when.operation = "key_unambiguous_bounded"
+when.int_limit = 20
+then.ok = false
+then.error_code = "260105"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.stage-duplicate-and-digest-conflict]
+at = ["unit"]
+writes = []
+when.operation = "stage_dup_conflict"
+when.text_arg = "payload-a"
+when.text_extra = "payload-b"
+then.ok = false
+then.error_code = "260103"
+then.category = "conflict"
+then.int_output = 1
+then.bool_output = true
+
+[cases.stage-concurrent-single-slot-quota-exclusion]
+at = ["unit"]
+writes = []
+when.operation = "concurrent_quota_slot"
+when.int_limit = 1
+when.int_input = 8
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.stage-wal-record-budget-rejected]
+at = ["unit"]
+writes = []
+when.operation = "wal_budget_reject"
+when.int_limit = 128
+then.ok = false
+then.error_code = "260115"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.bool_output = true
+
+[cases.begin-effect-full-max-receipts-redelivery-adv-c3]
+at = ["unit"]
+writes = []
+when.operation = "begin_effect_full_redelivery"
+when.int_limit = 1
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.claim-single-inflight-and-delivery-lifetime]
+at = ["unit"]
+writes = []
+when.operation = "claim_delivery_lifetime"
+when.int_input = 1
+then.ok = false
+then.error_code = "260108"
+then.category = "conflict"
+then.bool_output = true
+then.int_output = 1
+
+[cases.confirm-stale-attempt-zero-mutation-and-terminal-idempotent]
+at = ["unit"]
+writes = []
+when.operation = "confirm_stale_and_idempotent"
+when.int_input = 2
+then.ok = false
+then.error_code = "260109"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.reconcile-after-fence-durability-barrier-adv-c2]
+at = ["unit"]
+writes = []
+when.operation = "reconcile_fence_barrier"
+when.text_arg = "fence-evt-1"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 2

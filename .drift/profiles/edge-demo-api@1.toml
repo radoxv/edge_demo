@@ -1,0 +1,21 @@
+drift = "0.3"
+profile = "edge-demo-api@1"
+
+[schema.when]
+operation = { type = "string" }
+text_arg = { type = "string" }
+text_extra = { type = "string" }
+int_input = { type = "int" }
+int_limit = { type = "int" }
+int_extra = { type = "int" }
+
+[schema.then]
+ok = { type = "bool", ptr = "/ok" }
+error_code = { type = "string", ptr = "/error_code" }
+category = { type = "string", ptr = "/category" }
+int_output = { type = "int", ptr = "/int_output" }
+int_secondary = { type = "int", ptr = "/int_secondary" }
+int_tertiary = { type = "int", ptr = "/int_tertiary" }
+bool_output = { type = "bool", ptr = "/bool_output" }
+bool_secondary = { type = "bool", ptr = "/bool_secondary" }
+text_output = { type = "string", ptr = "/text_output" }
