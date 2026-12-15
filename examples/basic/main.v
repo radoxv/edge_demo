@@ -49,9 +49,44 @@ fn cleanup_demo_dir(dir string) {
 	}
 }
 
+const basic_example_profile_toml = 'profile_name = "lab"
+streams = 10
+default_count = 10000
+payload_bytes = 256
+out_of_order_permille = 150
+late_permille = 30
+window_size_ms = 5000
+allowed_lateness_ms = 2000
+late_policy = "side_output"
+max_key_bytes = 128
+max_payload_bytes = 4096
+max_pending = 12000
+max_pending_bytes = 8388608
+max_receipts = 12000
+page_size = 4096
+max_pages = 16384
+max_wal_record_bytes = 16384
+max_wal_bytes = 16777216
+max_keys = 40000
+max_versions_per_key = 128
+max_scan_rows = 40000
+vacuum_cadence = 32
+checkpoint_cadence = 1000
+mqtt_max_remaining_bytes = 16384
+mqtt_max_topic_bytes = 256
+mqtt_max_inflight = 8
+mqtt_max_subscriptions = 16
+mqtt_max_packet_size = 16392
+recover_chunk_size = 16
+otlp_max_queue_bytes = 65536
+otlp_max_batch_bytes = 16384
+otlp_max_reply_bytes = 4096
+otlp_max_attempts = 2
+'
+
 fn run() ! {
 	bi := edge_demo.build_info()
-	assert bi.version == '0.1.0'
+	assert bi.version == edge_demo.version
 	assert bi.manifest_schema == 'radoxv.run.v1'
 
 	// Run a compact deterministic end-to-end produce -> relay -> consume -> verify cycle.
@@ -69,7 +104,7 @@ fn run() ! {
 	cleanup_demo_dir(s_dir)
 	cleanup_demo_dir(r_dir)
 
-	mut prof := pipeline.load_profile('profiles/lab.toml')!
+	mut prof := pipeline.parse_profile_text(basic_example_profile_toml)!
 	defer {
 		prof.destroy()
 	}

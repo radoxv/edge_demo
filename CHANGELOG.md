@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.1.1
+
+### Fixed
+
+- `examples/basic/main.v`: Parse the explicit lab TOML profile in-memory via
+  `pipeline.parse_profile_text` and assert `bi.version == edge_demo.version` so
+  external consumers running the packaged example outside the repository working
+  directory (including isolated release tarball smoke tests and clean-room BOM
+  verticals) execute self-contained without requiring `profiles/lab.toml` in `cwd`.
+
 ## 0.1.0 - 2026-12-15
 
 ### Added

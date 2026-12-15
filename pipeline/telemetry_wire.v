@@ -321,7 +321,7 @@ pub fn emit_run_telemetry(prof &Profile, run_label string, event_count u64, coll
 		}
 		service_name:   'radoxv-edge-demo'
 		scope_name:     'edge_demo.pipeline'
-		scope_version:  '0.1.0'
+		scope_version:  '0.1.1'
 		resource_attrs: res_attrs
 		retry_base_ms:  1
 		retry_max_ms:   5
