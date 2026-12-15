@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["relay/tcp_loopback.v", "relay/mqtt_tcp.v", "relay/broker.v", "relay/worker.v", "relay/relay_test.v"]
+code = [
+  "relay/tcp_loopback.v", "relay/mqtt_tcp.v", "relay/broker.v", "relay/worker.v",
+  "relay/relay_test.v",
+]
 
 [cases.mqtt5-checked-publish-over-loopback-tcp]
 at = ["unit"]
@@ -85,3 +88,9 @@ then.error_code = ""
 then.int_output = 1
 then.int_secondary = 1
 then.int_tertiary = 0
+
+[approval]
+behavior_ref = "dr2b:f54cb448663e"
+assurance_ref = "dr2a:0e7a664b3e8b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T22:09:29Z

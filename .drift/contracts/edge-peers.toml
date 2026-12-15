@@ -68,3 +68,9 @@ then.ok = false
 then.error_code = "260311"
 then.category = "conflict"
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:0ced6720224e"
+assurance_ref = "dr2a:4399decb0f47"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T22:09:29Z

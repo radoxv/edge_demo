@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["edge_demo.v", "edge_demo_test.v", "pipeline/profile.v", "pipeline/telemetry_wire.v", "pipeline/pipeline.v", "pipeline/pipeline_test.v", "cmd/edge/main.v"]
+code = [
+  "edge_demo.v", "edge_demo_test.v", "pipeline/profile.v", "pipeline/telemetry_wire.v",
+  "pipeline/pipeline.v", "pipeline/pipeline_test.v", "cmd/edge/main.v",
+]
 
 [cases.profile-missing-keys-fail-closed]
 at = ["unit"]
@@ -64,3 +67,9 @@ when.operation = "energy_probe_honest"
 then.ok = true
 then.error_code = ""
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:9e8c0018e2db"
+assurance_ref = "dr2a:45a5752b8be1"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T22:09:29Z
