@@ -12,7 +12,9 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["outbox/record.v", "outbox/stage.v", "outbox/inbox.v", "outbox/relay.v", "outbox/outbox_test.v"]
+code = [
+  "outbox/record.v", "outbox/stage.v", "outbox/inbox.v", "outbox/relay.v", "outbox/outbox_test.v",
+]
 
 [cases.composite-keys-unambiguous-and-bounded]
 at = ["unit"]
@@ -102,3 +104,9 @@ then.error_code = ""
 then.bool_output = true
 then.bool_secondary = true
 then.int_output = 2
+
+[approval]
+behavior_ref = "dr2b:0c0d1a17cd7d"
+assurance_ref = "dr2a:5b1847b19985"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T22:09:29Z
