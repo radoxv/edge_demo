@@ -53,7 +53,7 @@ else
         if [ -f "$name.v" ]; then
             cp -- "$name.v" "$payload/"
             find . \( -path './.*' -o -name '.package-*' -o -path ./tools -o -path ./dist -o -path ./tests \) -prune \
-                -o -type f -name '*.v' ! -name '*_test.v' ! -path "./$name.v" \
+                -o -type f \( -name '*.v' -o -name '*.h' \) ! -name '*_test.v' ! -path "./$name.v" \
                 -exec cp --parents -t "$payload" -- {} +
             if [ -d profiles ]; then
                 find profiles -type f -name '*.toml' -exec cp --parents -t "$payload" -- {} +

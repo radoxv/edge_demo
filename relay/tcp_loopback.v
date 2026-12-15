@@ -51,8 +51,10 @@ $if !windows {
 	fn C.htonl(hostlong u32) u32
 } $else {
 	#flag windows -lws2_32
+	#flag windows -I @VMODROOT/relay
 	#include <winsock2.h>
 	#include <ws2tcpip.h>
+	#include "tcp_win_poll.h"
 
 	struct C.in_addr {
 	mut:
@@ -67,13 +69,6 @@ $if !windows {
 		sin_zero   [8]u8
 	}
 
-	struct C.WSAPOLLFD {
-	mut:
-		fd      u64
-		events  i16
-		revents i16
-	}
-
 	fn C.WSAStartup(wVersionRequired u16, lpWSAData voidptr) i32
 	fn C.socket(af i32, typ i32, protocol i32) u64
 	fn C.setsockopt(s u64, level i32, optname i32, optval &char, optlen i32) i32
@@ -84,7 +79,7 @@ $if !windows {
 	fn C.getsockname(s u64, name voidptr, namelen &i32) i32
 	fn C.send(s u64, buf &char, len i32, flags i32) i32
 	fn C.recv(s u64, buf &char, len i32, flags i32) i32
-	fn C.WSAPoll(fdArray &C.WSAPOLLFD, fds u32, timeout i32) i32
+	fn C.edge_demo_win_poll_sock(sock u64, writable i32, timeout_ms i32) i32
 	fn C.closesocket(s u64) i32
 	fn C.htons(hostshort u16) u16
 	fn C.ntohs(netshort u16) u16
@@ -226,12 +221,7 @@ fn tcp_poll_readable(sock LoopbackSock, timeout_ms i32) !int {
 			return int(rc)
 		}
 	} $else {
-		mut pfd := C.WSAPOLLFD{
-			fd:      sock.sock_win
-			events:  i16(C.POLLRDNORM)
-			revents: 0
-		}
-		rc := C.WSAPoll(&pfd, 1, timeout_ms)
+		rc := C.edge_demo_win_poll_sock(sock.sock_win, 0, timeout_ms)
 		if rc < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'socket poll failed')
 		}
@@ -336,12 +326,7 @@ fn tcp_poll_writable(sock LoopbackSock, timeout_ms i32) !int {
 			return int(rc)
 		}
 	} $else {
-		mut pfd := C.WSAPOLLFD{
-			fd:      sock.sock_win
-			events:  i16(C.POLLWRNORM)
-			revents: 0
-		}
-		rc := C.WSAPoll(&pfd, 1, timeout_ms)
+		rc := C.edge_demo_win_poll_sock(sock.sock_win, 1, timeout_ms)
 		if rc < 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'socket write poll failed')
 		}
