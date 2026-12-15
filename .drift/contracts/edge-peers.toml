@@ -1,0 +1,70 @@
+drift = "0.3"
+id = "edge-peers"
+intent = "Verify CRDT peer anti-entropy fail-closed metadata checks, syncdata 252011 full-merge fallback, durable out-of-order/duplicate/crash-resumable staged full causal merge preserving unpublished local writes (Adv-C1), memory budget enforcement, and membership-epoch tombstone GC invalidation."
+
+[use]
+profile = "edge-demo-api@1"
+
+[scope]
+surface = "edge_demo.peers"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["peers/peers.v", "peers/peers_test.v"]
+
+[cases.plan-fail-closed-metadata-mismatch-zero-mutation]
+at = ["unit"]
+writes = []
+when.operation = "plan_metadata_mismatch"
+when.text_arg = "other.domain"
+then.ok = false
+then.error_code = "260303"
+then.category = "conflict"
+then.bool_output = true
+
+[cases.plan-gc-horizon-252011-selects-full-merge]
+at = ["unit"]
+writes = []
+when.operation = "plan_gc_full_merge"
+when.int_limit = 8192
+then.ok = true
+then.error_code = ""
+then.text_output = "full_merge"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.multipage-out-of-order-duplicate-crash-resume-preserves-local-writes]
+at = ["unit"]
+writes = []
+when.operation = "staged_multipage_adv_c1"
+when.int_input = 6
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 7
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.staging-budget-exceeded-zero-cursor-advance]
+at = ["unit"]
+writes = []
+when.operation = "staging_budget_exceeded"
+when.int_limit = 256
+then.ok = false
+then.error_code = "260309"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.bool_output = true
+
+[cases.membership-epoch-change-invalidates-old-gc-horizon]
+at = ["unit"]
+writes = []
+when.operation = "membership_gc_invalidated"
+when.int_input = 2
+then.ok = false
+then.error_code = "260311"
+then.category = "conflict"
+then.bool_output = true

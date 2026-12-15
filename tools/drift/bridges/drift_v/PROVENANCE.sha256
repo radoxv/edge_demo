@@ -1,0 +1,8 @@
+# Upstream source: DRIFT integrations/v/drift_v, bridge 0.8.1
+# Reference: f252904b7c841e6c55a2deed3e3a70fa84fed9ec
+# Hashes cover this vendored copy, including local runtime and observation changes.
+d917a56d4d286cf7e322c7c5d340d73302688f307bbbfa78326bef7c659a79e9  tools/drift/bridges/drift_v/drift_checks.v
+5bdf9f222f6ec606a6018e5bcd714c2756a44c2a9af8661530d147f8506e646e  tools/drift/bridges/drift_v/drift_checks_test.v
+10844e06ac7bb5c4d228da967dee25687d6b433aafae099189c892970079018d  tools/drift/bridges/drift_v/drift_probes.v
+5a82822e8982058e3ce06e0b30587abc376bc38585e4d1078967f03027bf547b  tools/drift/bridges/drift_v/drift_v.v
+4f775921e2740a6e18d441ccd340d0e35af4de80f25601adde558e11995a49c1  tools/drift/bridges/drift_v/drift_v_ui.v

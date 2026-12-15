@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Multi-process crash/restart verification matrix for radoxv/edge_demo.
+
+Exercises all 6 forced-stop cuts + full-receiver max_receipts redelivery (Adv-C3)
+across all 4 GC combinations (default/none x sender/receiver) over real loopback
+MQTT 5.0 TCP using system mosquitto when available or an embedded Python MQTT 5.0
+loopback broker otherwise.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def decode_vbi(buf: bytes, start: int) -> tuple[int, int] | None:
+    val = 0
+    for i in range(4):
+        idx = start + i
+        if idx >= len(buf):
+            return None
+        b = buf[idx]
+        val |= (b & 0x7F) << (7 * i)
+        if (b & 0x80) == 0:
+            return val, i + 1
+    raise ValueError("vbi exceeds 4 bytes")
+
+
+def encode_vbi(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val > 0:
+            b |= 0x80
+        out.append(b)
+        if val == 0:
+            break
+    return bytes(out)
+
+
+def topic_matches(flt: str, topic: str) -> bool:
+    if topic.startswith("$") and (flt.startswith("#") or flt.startswith("+")):
+        return False
+    fp = flt.split("/")
+    tp = topic.split("/")
+    for i, f in enumerate(fp):
+        if f == "#":
+            return True
+        if i >= len(tp):
+            return False
+        if f != "+" and f != tp[i]:
+            return False
+    if len(tp) == len(fp):
+        return True
+    return len(fp) == len(tp) + 1 and fp[-1] == "#"
+
+
+class PythonMqtt5Broker:
+    """Minimal OASIS MQTT 5.0 loopback TCP broker for self-contained multi-process tests."""
+
+    def __init__(self) -> None:
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(16)
+        self._srv.setblocking(False)
+        self.port: int = self._srv.getsockname()[1]
+        self._stop = threading.Event()
+        self._clients: dict[socket.socket, dict] = {}
+        self._sel = selectors.DefaultSelector()
+        self._sel.register(self._srv, selectors.EVENT_READ)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _drop(self, sock: socket.socket) -> None:
+        try:
+            self._sel.unregister(sock)
+        except Exception:
+            pass
+        self._clients.pop(sock, None)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _send(self, sock: socket.socket, data: bytes) -> None:
+        try:
+            sock.sendall(data)
+        except Exception:
+            self._drop(sock)
+
+    def _fanout(self, topic: str, qos: int, retain: bool, resp_topic: str, payload: bytes) -> None:
+        for csock, st in list(self._clients.items()):
+            matched_qos = None
+            for flt, sub_qos in st["subs"].items():
+                if topic_matches(flt, topic):
+                    cand = min(qos, sub_qos)
+                    matched_qos = cand if matched_qos is None else max(matched_qos, cand)
+            if matched_qos is None:
+                continue
+            var = bytearray()
+            tb = topic.encode("utf-8")
+            var.extend(struct.pack("!H", len(tb)))
+            var.extend(tb)
+            if matched_qos > 0:
+                pid = st["next_pid"]
+                st["next_pid"] = 1 if pid == 65535 else pid + 1
+                var.extend(struct.pack("!H", pid))
+            props = bytearray()
+            if resp_topic:
+                rb = resp_topic.encode("utf-8")
+                props.append(0x08)
+                props.extend(struct.pack("!H", len(rb)))
+                props.extend(rb)
+            var.extend(encode_vbi(len(props)))
+            var.extend(props)
+            var.extend(payload)
+            hdr_b = 0x30 | ((matched_qos & 0x03) << 1) | (1 if retain else 0)
+            pkt = bytes([hdr_b]) + encode_vbi(len(var)) + bytes(var)
+            self._send(csock, pkt)
+
+    def _handle_packet(self, sock: socket.socket, st: dict, hdr_b: int, body: bytes) -> None:
+        ptype = hdr_b >> 4
+        flags = hdr_b & 0x0F
+        if ptype == 1:  # CONNECT -> MQTT 5.0 CONNACK
+            self._send(sock, b"\x20\x03\x00\x00\x00")
+        elif ptype == 8:  # SUBSCRIBE -> SUBACK
+            pid = struct.unpack("!H", body[:2])[0]
+            res = decode_vbi(body, 2)
+            assert res is not None
+            plen, vn = res
+            pos = 2 + vn + plen
+            flen = struct.unpack("!H", body[pos:pos + 2])[0]
+            pos += 2
+            flt = body[pos:pos + flen].decode("utf-8")
+            qos = body[pos + flen] & 0x03
+            st["subs"][flt] = min(qos, 1)
+            self._send(sock, struct.pack("!BBHBB", 0x90, 4, pid, 0, min(qos, 1)))
+        elif ptype == 10:  # UNSUBSCRIBE -> UNSUBACK
+            pid = struct.unpack("!H", body[:2])[0]
+            res = decode_vbi(body, 2)
+            assert res is not None
+            plen, vn = res
+            pos = 2 + vn + plen
+            flen = struct.unpack("!H", body[pos:pos + 2])[0]
+            pos += 2
+            flt = body[pos:pos + flen].decode("utf-8")
+            st["subs"].pop(flt, None)
+            self._send(sock, struct.pack("!BBHBB", 0xB0, 4, pid, 0, 0))
+        elif ptype == 3:  # PUBLISH
+            qos = (flags >> 1) & 0x03
+            retain = bool(flags & 0x01)
+            tlen = struct.unpack("!H", body[:2])[0]
+            pos = 2
+            topic = body[pos:pos + tlen].decode("utf-8")
+            pos += tlen
+            pid = 0
+            if qos > 0:
+                pid = struct.unpack("!H", body[pos:pos + 2])[0]
+                pos += 2
+            res = decode_vbi(body, pos)
+            assert res is not None
+            plen, vn = res
+            pos += vn
+            pend = pos + plen
+            resp_topic = ""
+            while pos < pend:
+                prop_id = body[pos]
+                pos += 1
+                if prop_id == 0x01:
+                    pos += 1
+                elif prop_id == 0x02:
+                    pos += 4
+                elif prop_id == 0x23:
+                    pos += 2
+                elif prop_id == 0x08:
+                    rlen = struct.unpack("!H", body[pos:pos + 2])[0]
+                    pos += 2
+                    resp_topic = body[pos:pos + rlen].decode("utf-8")
+                    pos += rlen
+                elif prop_id in (0x03, 0x09):
+                    blen = struct.unpack("!H", body[pos:pos + 2])[0]
+                    pos += 2 + blen
+                elif prop_id == 0x26:
+                    klen = struct.unpack("!H", body[pos:pos + 2])[0]
+                    pos += 2 + klen
+                    vlen = struct.unpack("!H", body[pos:pos + 2])[0]
+                    pos += 2 + vlen
+                else:
+                    pos = pend
+            payload = body[pos:]
+            if qos == 1:
+                self._send(sock, struct.pack("!BBH", 0x40, 2, pid))
+            self._fanout(topic, qos, retain, resp_topic, payload)
+        elif ptype == 4:  # PUBACK
+            pass
+        elif ptype == 12:  # PINGREQ -> PINGRESP
+            self._send(sock, b"\xD0\x00")
+        elif ptype == 14:  # DISCONNECT
+            self._drop(sock)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            events = self._sel.select(timeout=0.02)
+            for key, _ in events:
+                sock = key.fileobj
+                if sock is self._srv:
+                    try:
+                        csock, _ = self._srv.accept()
+                        csock.setblocking(False)
+                        csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self._clients[csock] = {"buf": bytearray(), "subs": {}, "next_pid": 1}
+                        self._sel.register(csock, selectors.EVENT_READ)
+                    except Exception:
+                        pass
+                else:
+                    st = self._clients.get(sock)
+                    if st is None:
+                        continue
+                    try:
+                        chunk = sock.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except Exception:
+                        self._drop(sock)
+                        continue
+                    if not chunk:
+                        self._drop(sock)
+                        continue
+                    st["buf"].extend(chunk)
+                    while len(st["buf"]) >= 2:
+                        res = decode_vbi(st["buf"], 1)
+                        if res is None:
+                            break
+                        rem, vn = res
+                        total = 1 + vn + rem
+                        if len(st["buf"]) < total:
+                            break
+                        hdr_b = st["buf"][0]
+                        body = bytes(st["buf"][1 + vn:total])
+                        del st["buf"][:total]
+                        self._handle_packet(sock, st, hdr_b, body)
+        for csock in list(self._clients):
+            self._drop(csock)
+        try:
+            self._sel.unregister(self._srv)
+        except Exception:
+            pass
+        self._srv.close()
+        self._sel.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+
+
+def start_broker(work_dir: Path) -> tuple[str, int, object]:
+    mosq = shutil.which("mosquitto")
+    if mosq:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        conf = work_dir / "mosquitto.conf"
+        conf.write_text(
+            f"listener {port} 127.0.0.1\nallow_anonymous true\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [mosq, "-c", str(conf)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    return "mosquitto", port, proc
+            except OSError:
+                time.sleep(0.05)
+        proc.terminate()
+    broker = PythonMqtt5Broker()
+    return "embedded-python-mqtt5", broker.port, broker
+
+
+def stop_broker(kind: str, handle: object) -> None:
+    if kind == "mosquitto":
+        proc = handle
+        proc.terminate()
+        proc.wait(timeout=3)
+    else:
+        handle.stop()
+
+
+def build_binaries(out_dir: Path) -> dict[str, Path]:
+    v_bin = os.environ.get("V") or "v"
+    shim = ROOT / ".build" / "vmodules"
+    shim.mkdir(parents=True, exist_ok=True)
+    link = shim / "edge_demo"
+    if not link.exists():
+        link.symlink_to(ROOT)
+    vmodules = os.pathsep.join([str(shim), str(ROOT.parent), str(Path.home() / ".vmodules")])
+    env = dict(os.environ, V_C_ERROR_BUG_REPORT_DISABLED="1", VMODULES=vmodules)
+
+    bins: dict[str, Path] = {}
+    for mode, extra in (("default", []), ("none", ["-gc", "none"])):
+        target = out_dir / f"edge_gc_{mode}"
+        cmd = [v_bin, *extra, "-o", str(target), str(ROOT / "cmd" / "edge")]
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+        bins[mode] = target
+    return bins
+
+
+def run_verify(
+    edge_bin: Path,
+    sender_dir: Path,
+    receiver_dir: Path,
+    profile: Path,
+    allow_unconsumed: bool = True,
+) -> dict:
+    extra = ["--allow-unconsumed"] if allow_unconsumed else []
+    proc = subprocess.run(
+        [
+            str(edge_bin),
+            "verify",
+            "--sender",
+            str(sender_dir),
+            "--receiver",
+            str(receiver_dir),
+            "--profile",
+            str(profile),
+            "--json",
+            *extra,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def run_trial(
+    sender_bin: Path,
+    recv_bin: Path,
+    profile: Path,
+    broker_port: int,
+    work_dir: Path,
+    cut: int,
+    max_receipts: int = 0,
+) -> None:
+    s_dir = work_dir / "sender"
+    r_dir = work_dir / "receiver"
+    broker_arg = f"127.0.0.1:{broker_port}"
+    mr_flags = ["--max-receipts", str(max_receipts)] if max_receipts > 0 else []
+
+    if cut == 1:
+        # Forced stop BEFORE producer commit -> 0 effects!
+        p = subprocess.run(
+            [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
+             "--profile", str(profile), "--cut", "1"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        assert p.returncode == 99, f"cut 1 expected exit 99, got {p.returncode}: {p.stderr}"
+        # Initialize empty receiver via verify? Run relay (0 pending) + verify -> 0 effects!
+        subprocess.run(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--receiver", str(r_dir),
+             "--profile", str(profile)],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        man = run_verify(sender_bin, s_dir, r_dir, profile)
+        assert man["counts"]["applied"] == 0 and man["counts"]["confirmed"] == 0 and man["counts"]["pending"] == 0
+        return
+
+    if cut == 2:
+        p = subprocess.run(
+            [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
+             "--profile", str(profile), "--cut", "2"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        assert p.returncode == 99, f"cut 2 expected exit 99, got {p.returncode}"
+    else:
+        subprocess.run(
+            [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
+             "--profile", str(profile)],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+
+    if cut == 3:
+        # Forced stop AFTER claim, BEFORE network send!
+        p = subprocess.run(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+             "--profile", str(profile), "--cut", "3"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        assert p.returncode == 99, f"cut 3 expected exit 99, got {p.returncode}"
+
+    elif cut in (4, 5):
+        # Start receiver with --cut 4 or --cut 5, then sender relay (sender times out waiting for ack).
+        rx_proc = subprocess.Popen(
+            [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
+             "--profile", str(profile), "--expect", "1", "--cut", str(cut), *mr_flags],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.15)
+        tx_proc = subprocess.Popen(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+             "--profile", str(profile)],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        rx_rc = rx_proc.wait(timeout=10)
+        assert rx_rc == 99, f"cut {cut} consumer expected exit 99, got {rx_rc}: {rx_proc.stderr.read()}"
+        # Kill sender waiting on ack (simulating link/worker restart after receiver crash).
+        tx_proc.kill()
+        tx_proc.wait(timeout=5)
+
+    elif cut == 6:
+        # Normal receive, relay crashes AFTER local confirm!
+        rx_proc = subprocess.Popen(
+            [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
+             "--profile", str(profile), "--expect", "1", *mr_flags],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.15)
+        p = subprocess.run(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+             "--profile", str(profile), "--cut", "6"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        assert p.returncode == 99, f"cut 6 expected exit 99, got {p.returncode}"
+        assert rx_proc.wait(timeout=10) == 0
+
+        # Restart relay after cut 6 -> MUST report delivered=0 (0 re-sends)!
+        p2 = subprocess.run(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+             "--profile", str(profile)],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        assert "delivered=0" in p2.stdout, f"cut 6 restart re-sent event: {p2.stdout}"
+        man = run_verify(sender_bin, s_dir, r_dir, profile)
+        assert man["counts"]["applied"] == 1 and man["counts"]["confirmed"] == 1
+        assert man["counts"]["pending"] == 0 and man["counts"]["reconciling"] == 0
+        assert man["digest_matched"] is True
+        return
+
+    # Recovery phase for cuts 2, 3, 4, 5 (including full-receiver max_receipts=1)!
+    rx_rec = subprocess.Popen(
+        [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
+         "--profile", str(profile), "--expect", "1", *mr_flags],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    time.sleep(0.15)
+    tx_rec = subprocess.run(
+        [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+         "--profile", str(profile)],
+        cwd=ROOT, check=True, capture_output=True, text=True, timeout=15,
+    )
+    assert rx_rec.wait(timeout=10) == 0, f"recovery consumer failed: {rx_rec.stderr.read()}"
+    assert "confirmed=1" in tx_rec.stdout, f"expected confirmed=1 on recovery: {tx_rec.stdout}"
+
+    man = run_verify(sender_bin, s_dir, r_dir, profile)
+    assert man["counts"]["applied"] == 1, f"cut {cut} expected applied=1, got {man}"
+    assert man["counts"]["confirmed"] == 1, f"cut {cut} expected confirmed=1, got {man}"
+    assert man["counts"]["pending"] == 0, f"cut {cut} expected pending=0, got {man}"
+    assert man["counts"]["reconciling"] == 0, f"cut {cut} expected reconciling=0, got {man}"
+    assert man["digest_matched"] is True, f"cut {cut} digest mismatch: {man}"
+
+
+def main() -> None:
+    profile = ROOT / "profiles" / "lab.toml"
+    with tempfile.TemporaryDirectory(prefix="edge_restart_driver_") as td:
+        tmp = Path(td)
+        bins = build_binaries(tmp / "bin")
+        broker_kind, broker_port, broker_handle = start_broker(tmp)
+        print(f"[restart_driver] broker={broker_kind} port={broker_port}")
+        try:
+            combos = [
+                ("default", "default"),
+                ("default", "none"),
+                ("none", "default"),
+                ("none", "none"),
+            ]
+            scenarios = [
+                ("cut1_before_producer_commit", 1, 0),
+                ("cut2_after_producer_before_claim", 2, 0),
+                ("cut3_after_claim_before_send", 3, 0),
+                ("cut4_after_send_before_remote_commit", 4, 0),
+                ("cut5_after_remote_commit_before_ack", 5, 0),
+                ("cut5_full_receiver_max_receipts_1", 5, 1),
+                ("cut6_after_local_confirm", 6, 0),
+            ]
+            total = 0
+            for s_gc, r_gc in combos:
+                for label, cut, mr in scenarios:
+                    trial_dir = tmp / f"{s_gc}_{r_gc}_{label}"
+                    trial_dir.mkdir(parents=True, exist_ok=True)
+                    run_trial(bins[s_gc], bins[r_gc], profile, broker_port, trial_dir, cut, mr)
+                    total += 1
+                    print(f"  PASS [{total:02d}/28] sender={s_gc:<7} recv={r_gc:<7} {label}")
+
+            # Regression test for Rev-C1 / Adv-M17: external-broker multi-process consume
+            # exceeding max_versions_per_key (128) MUST vacuum/checkpoint cleanly + full consume/verify!
+            bulk_dir = tmp / "bulk_140_broker"
+            bulk_s = bulk_dir / "sender"
+            bulk_r = bulk_dir / "receiver"
+            bulk_dir.mkdir(parents=True, exist_ok=True)
+            broker_arg = f"127.0.0.1:{broker_port}"
+            subprocess.run(
+                [str(bins["none"]), "produce", "--seed", "41", "--count", "140",
+                 "--store", str(bulk_s), "--profile", str(profile)],
+                cwd=ROOT, check=True, capture_output=True, text=True,
+            )
+            rx_bulk = subprocess.Popen(
+                [str(bins["none"]), "consume", "--store", str(bulk_r), "--broker", broker_arg,
+                 "--profile", str(profile), "--expect", "140"],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.15)
+            subprocess.run(
+                [str(bins["none"]), "relay", "--store", str(bulk_s), "--broker", broker_arg,
+                 "--profile", str(profile)],
+                cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
+            )
+            assert rx_bulk.wait(timeout=30) == 0, f"bulk consumer failed: {rx_bulk.stderr.read()}"
+            # Run offline window consume + strict verify (without --allow-unconsumed)!
+            subprocess.run(
+                [str(bins["none"]), "consume", "--store", str(bulk_r), "--profile", str(profile)],
+                cwd=ROOT, check=True, capture_output=True, text=True,
+            )
+            bulk_man = run_verify(bins["none"], bulk_s, bulk_r, profile, allow_unconsumed=False)
+            assert bulk_man["counts"]["applied"] == 140
+            assert bulk_man["counts"]["confirmed"] == 140
+            assert bulk_man["counts"]["pending"] == 0
+            assert bulk_man["oracle_matched"] is True
+            assert bulk_man["digest_matched"] is True
+            print("  PASS [29/29] sender=none    recv=none    external_broker_140_events_vacuum_and_strict_verify")
+            print(f"[restart_driver] ALL 29 multi-process trials PASSED (broker={broker_kind})")
+        finally:
+            stop_broker(broker_kind, broker_handle)
+
+
+if __name__ == "__main__":
+    main()

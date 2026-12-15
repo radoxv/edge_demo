@@ -1,0 +1,17 @@
+name: Release
+
+'on':
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    uses: radoxv/.github/.github/workflows/v-library-release.yml@4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2 # v1.0.6
+    with:
+      attach_drift_evidence: true

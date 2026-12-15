@@ -1,0 +1,87 @@
+drift = "0.3"
+id = "edge-relay"
+intent = "Verify OASIS MQTT 5.0 loopback TCP CheckedPublishFn transport and strict 6-cut crash-recovery matrix including full-receiver max_receipts redelivery correlation and terminal zero-resend discipline."
+
+[use]
+profile = "edge-demo-api@1"
+
+[scope]
+surface = "edge_demo.relay"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["relay/tcp_loopback.v", "relay/mqtt_tcp.v", "relay/broker.v", "relay/worker.v", "relay/relay_test.v"]
+
+[cases.mqtt5-checked-publish-over-loopback-tcp]
+at = ["unit"]
+writes = []
+when.operation = "mqtt5_checked_loopback"
+when.text_arg = "edge/events/s0"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 1
+
+[cases.cut-1-before-producer-commit-zero-effects]
+at = ["unit"]
+writes = []
+when.operation = "relay_cut_matrix"
+when.int_input = 1
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 0
+then.int_tertiary = 0
+
+[cases.cut-3-after-claim-epoch-recovery-one-effect]
+at = ["unit"]
+writes = []
+when.operation = "relay_cut_matrix"
+when.int_input = 3
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+
+[cases.cut-4-after-send-deduplicated-one-effect]
+at = ["unit"]
+writes = []
+when.operation = "relay_cut_matrix"
+when.int_input = 4
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+
+[cases.cut-5-full-receiver-max-receipts-ack-correlated]
+at = ["unit"]
+writes = []
+when.operation = "relay_cut_matrix"
+when.int_input = 5
+when.int_limit = 1
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.cut-6-after-confirm-terminal-zero-resends]
+at = ["unit"]
+writes = []
+when.operation = "relay_cut_matrix"
+when.int_input = 6
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 0
