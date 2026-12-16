@@ -87,7 +87,8 @@ pub fn (p &Profile) validate() ! {
 	max_window_ms := i64(86_400_000) // 24h ceiling guarantees ms * 1_000_000 fits in i64
 	if p.profile_name == '' || p.streams <= 0 || p.default_count == 0 || p.payload_bytes < 48
 		|| p.out_of_order_permille < 0 || p.out_of_order_permille > 1000 || p.late_permille < 0
-		|| p.late_permille > 1000 || p.window_size_ms <= 0 || p.window_size_ms > max_window_ms
+		|| p.late_permille > 1000 || p.out_of_order_permille + p.late_permille > 1000
+		|| p.window_size_ms <= 0 || p.window_size_ms > max_window_ms
 		|| p.allowed_lateness_ms < 0 || p.allowed_lateness_ms > max_window_ms {
 		return errors.new_literal(err_invalid_profile, .invalid_input, 'invalid pipeline workload parameters in profile')
 	}
@@ -97,7 +98,7 @@ pub fn (p &Profile) validate() ! {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_profile, .invalid_input, 'invalid outbox limits in profile')
 	}
-	if p.payload_bytes > p.max_payload_bytes {
+	if p.payload_bytes > p.max_payload_bytes || p.max_payload_bytes > max_i32 - 512 {
 		return errors.new_literal(err_invalid_profile, .invalid_input, 'payload_bytes exceeds max_payload_bytes in profile')
 	}
 	sc := p.store_config(.memory_only)
@@ -107,12 +108,46 @@ pub fn (p &Profile) validate() ! {
 	}
 	// Composed capacity invariants (Adv-M17):
 	// 1. Event record value must fit comfortably inside a checkpoint BPlusTree leaf page.
-	if p.payload_bytes > p.page_size - 512 {
+	if p.page_size < 512 || p.payload_bytes > p.page_size - 512 {
 		return errors.new_literal(err_invalid_profile, .invalid_input, 'payload_bytes too large for storage page_size checkpoint leaf')
 	}
 	// 2. Even a 1-stream workload performing 2 hot-key updates per event must vacuum before max_versions_per_key.
-	if p.vacuum_cadence == 0 || p.vacuum_cadence > u64(p.max_versions_per_key - 2) / u64(2) {
+	if p.max_versions_per_key < 4 || p.vacuum_cadence == 0
+		|| p.vacuum_cadence > u64(p.max_versions_per_key - 2) / u64(2) {
 		return errors.new_literal(err_invalid_profile, .invalid_input, 'vacuum_cadence exceeds safe hot-key max_versions_per_key headroom')
+	}
+	// 3. Exact worst-case WAL stage record, MQTT remaining length, and MQTT total packet ceilings
+	// (matching outbox.estimate_stage_wal_bytes and EDEV PUBLISH wire framing for generated ids/streams).
+	max_src_len := u64(11) // 'edge-node-0'
+	max_id_len := u64(23) // 'ev-' + max_u64 (20 digits)
+	max_stream_len := u64(11) // 's' + max_i32 (10 digits)
+	pay_u64 := u64(p.payload_bytes)
+	exact_wal := u64(16 + 4 * 9) + (u64(13) + max_stream_len) +
+		(u64(73) + max_src_len + max_id_len + max_stream_len + pay_u64) +
+		(u64(9) + max_src_len + max_id_len) + (u64(48) + max_stream_len) + u64(12 + 28) +
+		(u64(5) + max_stream_len + u64(21))
+	k_plus_wal := pay_u64 + max_src_len + max_id_len + max_stream_len +
+		outbox.stage_wal_overhead_bytes
+	min_wal_rec := if exact_wal > k_plus_wal { exact_wal } else { k_plus_wal }
+	// EDEV payload + MQTT 5.0 PUBLISH variable header (topic 'edge/events/<stream>', pid, response_topic 'edge/acks/<stream>').
+	edev_bytes := u64(72) + max_src_len + max_id_len + max_stream_len + pay_u64
+	mqtt_var_hdr := u64(2 + 12) + max_stream_len + u64(2 + 1 + 3 + 10) + max_stream_len
+	min_mqtt_rem := edev_bytes + mqtt_var_hdr
+	vbi_bytes := if min_mqtt_rem < 128 {
+		u64(1)
+	} else if min_mqtt_rem < 16384 {
+		u64(2)
+	} else if min_mqtt_rem < 2_097_152 {
+		u64(3)
+	} else {
+		u64(4)
+	}
+	min_mqtt_pkt := u64(1) + vbi_bytes + min_mqtt_rem
+	min_topic_bytes := int(u64(12) + max_stream_len)
+	if p.max_wal_record_bytes < min_wal_rec || u64(p.mqtt_max_remaining_bytes) < min_mqtt_rem
+		|| p.mqtt_max_topic_bytes < min_topic_bytes
+		|| (p.mqtt_max_packet_size > 0 && u64(p.mqtt_max_packet_size) < min_mqtt_pkt) {
+		return errors.new_literal(err_invalid_profile, .invalid_input, 'wal or mqtt frame limit smaller than worst-case event envelope')
 	}
 	ml := p.mqtt_limits()
 	ml.validate() or {

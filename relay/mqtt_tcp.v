@@ -177,6 +177,24 @@ fn alloc_packet_id(mut st MqttTcpState) u16 {
 }
 
 fn encode_publish_packet(msg &mqtt.Message, props &mqtt.PublishProperties, size mqtt.PublishSize, pid u16) ![]u8 {
+	if (!props.omit_topic_name && msg.topic.len > int(max_u16))
+		|| props.correlation_data.len > int(max_u16) || props.content_type.len > int(max_u16) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mqtt publish field exceeds u16 wire length')
+	}
+	eff_resp_chk := if props.response_topic != '' {
+		props.response_topic
+	} else {
+		msg.response_topic
+	}
+	if eff_resp_chk.len > int(max_u16) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mqtt response_topic exceeds u16 wire length')
+	}
+	for i := 0; i < props.user_properties.len; i++ {
+		if props.user_properties[i].key.len > int(max_u16)
+			|| props.user_properties[i].value.len > int(max_u16) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mqtt user property exceeds u16 wire length')
+		}
+	}
 	total := int(size.total_bytes)
 	mut pkt := []u8{len: total, cap: total}
 	mut ok := false
@@ -274,19 +292,33 @@ fn encode_publish_packet(msg &mqtt.Message, props &mqtt.PublishProperties, size 
 }
 
 // Read one complete MQTT 5.0 packet, validating the fixed header against limits
-// BEFORE allocating the body buffer (enforcing wire.mqtt.validate_inbound_fixed_header).
+// BEFORE allocating the body buffer (enforcing wire.mqtt.validate_inbound_fixed_header)
+// under a single monotonic deadline across both fixed header and body bytes.
 fn read_mqtt_packet(sock LoopbackSock, limits mqtt.MqttLimits, timeout_ms i32) !(mqtt.InboundPacketHeader, []u8) {
+	if timeout_ms <= 0 {
+		return errors.new_literal(err_timeout, .timeout, 'loopback TCP packet read deadline exceeded')
+	}
+	start_ns := mono_now_ns()
+	budget_ns := u64(timeout_ms) * u64(1_000_000)
 	mut prefix := []u8{len: 5, cap: 5}
 	defer {
 		unsafe { prefix.free() }
 	}
-	tcp_read_exact(sock, mut prefix, 0, 1, timeout_ms)!
+	rem0 := remaining_deadline_ms(start_ns, budget_ns)
+	if rem0 <= 0 {
+		return errors.new_literal(err_timeout, .timeout, 'loopback TCP packet read deadline exceeded')
+	}
+	tcp_read_exact(sock, mut prefix, 0, 1, rem0)!
 	mut plen := 1
 	for {
 		if plen >= 5 {
 			return errors.new_literal(mqtt.err_invalid_vbi, .corrupt, 'mqtt remaining length vbi exceeds 4 bytes')
 		}
-		tcp_read_exact(sock, mut prefix, plen, 1, timeout_ms)!
+		rem_b := remaining_deadline_ms(start_ns, budget_ns)
+		if rem_b <= 0 {
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP packet read deadline exceeded')
+		}
+		tcp_read_exact(sock, mut prefix, plen, 1, rem_b)!
 		b := prefix[plen]
 		plen++
 		if (b & 0x80) == 0 {
@@ -306,7 +338,12 @@ fn read_mqtt_packet(sock LoopbackSock, limits mqtt.MqttLimits, timeout_ms i32) !
 	rem := int(hdr.remaining_bytes)
 	mut body := if rem > 0 { []u8{len: rem, cap: rem} } else { []u8{} }
 	if rem > 0 {
-		tcp_read_exact(sock, mut body, 0, rem, timeout_ms) or {
+		rem_body := remaining_deadline_ms(start_ns, budget_ns)
+		if rem_body <= 0 {
+			unsafe { body.free() }
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP packet read deadline exceeded')
+		}
+		tcp_read_exact(sock, mut body, 0, rem, rem_body) or {
 			unsafe { body.free() }
 			return err
 		}
@@ -325,14 +362,13 @@ fn send_puback(sock LoopbackSock, pid u16) ! {
 	tcp_write_all(sock, ack)!
 }
 
-fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8) !mqtt.Message {
+fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8, limits mqtt.MqttLimits) !mqtt.Message {
 	qos_bits := (hdr.flags >> 1) & 0x03
 	qos := match qos_bits {
 		0 { mqtt.Qos.at_most_once_0 }
 		1 { mqtt.Qos.at_least_once_1 }
-		2 { mqtt.Qos.exactly_once_protocol_2 }
 		else {
-			return errors.new_literal(err_protocol, .corrupt, 'invalid mqtt publish qos')
+			return errors.new_literal(err_protocol, .corrupt, 'unsupported or invalid mqtt publish qos')
 		}
 	}
 	dup := ((hdr.flags >> 3) & 0x01) != 0
@@ -344,6 +380,9 @@ fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8) !mqtt.Message {
 	mut pos := 2
 	if tlen == 0 || body.len - pos < tlen {
 		return errors.new_literal(err_protocol, .corrupt, 'truncated mqtt publish topic')
+	}
+	if limits.max_topic_bytes > 0 && tlen > limits.max_topic_bytes {
+		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'mqtt publish topic exceeds max_topic_bytes')
 	}
 	topic := decode_mqtt_str_owned(body, pos, tlen)
 	defer {
@@ -359,6 +398,9 @@ fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8) !mqtt.Message {
 			return errors.new_literal(err_protocol, .corrupt, 'truncated mqtt publish packet_id')
 		}
 		pid = get_u16_be(body, pos)
+		if pid == 0 {
+			return errors.new_literal(err_protocol, .corrupt, 'mqtt qos > 0 publish requires non-zero packet_id')
+		}
 		pos += 2
 	}
 
@@ -393,8 +435,8 @@ fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8) !mqtt.Message {
 		pos++
 		match pid_prop {
 			0x01 {
-				if prop_end - pos < 1 {
-					return errors.new_literal(err_protocol, .corrupt, 'truncated property 0x01')
+				if prop_end - pos < 1 || body[pos] > 1 {
+					return errors.new_literal(err_protocol, .corrupt, 'invalid or truncated property 0x01')
 				}
 				pos += 1
 			}
@@ -418,6 +460,9 @@ fn decode_publish_body(hdr mqtt.InboundPacketHeader, body []u8) !mqtt.Message {
 				pos += 2
 				if prop_end - pos < rlen {
 					return errors.new_literal(err_protocol, .corrupt, 'truncated response_topic')
+				}
+				if limits.max_topic_bytes > 0 && rlen > limits.max_topic_bytes {
+					return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'mqtt response_topic exceeds max_topic_bytes')
 				}
 				if resp_topic != '' {
 					unsafe { resp_topic.free() }
@@ -506,7 +551,10 @@ fn buffer_interleaved_publish(mut st MqttTcpState, hdr mqtt.InboundPacketHeader,
 		tcp_close(mut st.sock)
 		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'mqtt inbound buffer full')
 	}
-	mut msg := decode_publish_body(hdr, body)!
+	mut msg := decode_publish_body(hdr, body, st.limits) or {
+		tcp_close(mut st.sock)
+		return err
+	}
 	if msg.qos == .at_least_once_1 && msg.packet_id > 0 {
 		send_puback(st.sock, msg.packet_id) or {
 			msg.destroy()
@@ -521,6 +569,13 @@ fn buffer_interleaved_publish(mut st MqttTcpState, hdr mqtt.InboundPacketHeader,
 fn mqtt_tcp_connect_cb(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfig, id &identity.Identity) ! {
 	_ = id
 	ctx.check()!
+	if cfg.client_id.len > int(max_u16) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mqtt client_id exceeds u16 wire length')
+	}
+	rem_u64 := u64(11 + 2) + u64(cfg.client_id.len)
+	if rem_u64 > u64(cfg.limits.max_remaining_bytes) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mqtt CONNECT exceeds max_remaining_bytes')
+	}
 	mut st := unsafe { &MqttTcpState(self) }
 	st.mtx.lock()
 	defer {
@@ -542,7 +597,7 @@ fn mqtt_tcp_connect_cb(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfi
 	// Build MQTT 5.0 CONNECT packet:
 	// Variable header: "MQTT" (6B) + level 5 (1B) + flags (1B) + keepalive (2B) + props len 0 (1B) = 11B
 	// Payload: client_id (2 + len)
-	rem := u32(11 + 2 + cfg.client_id.len)
+	rem := u32(rem_u64)
 	mut vbi_buf := []u8{len: 4, cap: 4}
 	defer {
 		unsafe { vbi_buf.free() }
@@ -582,10 +637,26 @@ fn mqtt_tcp_connect_cb(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfi
 			unsafe { body.free() }
 		}
 	}
-	// MQTT 5.0 CONNACK requires >= 3 bytes (ack flags + reason code + properties VBI) (Adv-M10).
-	if hdr.packet_type != .connack || body.len < 3 || body[1] != 0 {
+	// MQTT 5.0 CONNACK requires >= 3 bytes (ack flags <= 1, Session Present == 0 when clean_start, reason code == 0, valid properties VBI).
+	if hdr.packet_type != .connack || body.len < 3 || body[0] > 1
+		|| (cfg.clean_start && body[0] != 0) || body[1] != 0 {
 		tcp_close(mut sock)
 		return errors.new_literal(err_protocol, .unavailable, 'mqtt broker rejected CONNECT')
+	}
+	conn_tail := body.len - 2
+	mut conn_ph := []u8{len: if conn_tail < 4 { conn_tail } else { 4 }, cap: 4}
+	for i := 0; i < conn_ph.len; i++ {
+		conn_ph[i] = body[2 + i]
+	}
+	conn_plen, conn_vn := mqtt.decode_vbi(conn_ph) or {
+		unsafe { conn_ph.free() }
+		tcp_close(mut sock)
+		return err
+	}
+	unsafe { conn_ph.free() }
+	if 2 + conn_vn + int(conn_plen) != body.len {
+		tcp_close(mut sock)
+		return errors.new_literal(err_protocol, .corrupt, 'malformed mqtt CONNACK properties length')
 	}
 	st.sock = sock
 }
@@ -599,6 +670,10 @@ fn mqtt_tcp_subscribe_cb(self voidptr, mut ctx bctx.Context, filter string, qos 
 	}
 	if !st.sock.is_valid() {
 		return errors.new_literal(err_not_connected, .closed, 'mqtt tcp transport not connected')
+	}
+	if filter == '' || filter.len > int(max_u16)
+		|| (st.limits.max_topic_bytes > 0 && filter.len > st.limits.max_topic_bytes) {
+		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'mqtt subscribe filter exceeds limits')
 	}
 	pid := alloc_packet_id(mut st)
 	qos_b := match qos {
@@ -634,8 +709,19 @@ fn mqtt_tcp_subscribe_cb(self voidptr, mut ctx bctx.Context, filter string, qos 
 		return err
 	}
 
+	wait_start := mono_now_ns()
+	wait_budget := u64(st.cfg.io_timeout_ms) * u64(1_000_000)
 	for {
-		hdr, body := read_mqtt_packet(st.sock, st.limits, st.cfg.io_timeout_ms) or {
+		ctx.check() or {
+			tcp_close(mut st.sock)
+			return err
+		}
+		rem_ms := remaining_deadline_ms(wait_start, wait_budget)
+		if rem_ms <= 0 {
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP subscribe deadline exceeded')
+		}
+		hdr, body := read_mqtt_packet(st.sock, st.limits, rem_ms) or {
 			tcp_close(mut st.sock)
 			return err
 		}
@@ -655,9 +741,10 @@ fn mqtt_tcp_subscribe_cb(self voidptr, mut ctx bctx.Context, filter string, qos 
 			if body.cap > 0 {
 				unsafe { body.free() }
 			}
+			tcp_close(mut st.sock)
 			return errors.new_literal(err_protocol, .unavailable, 'unexpected packet waiting for SUBACK')
 		}
-		// Skip SUBACK properties VBI to read reason code byte.
+		// Skip SUBACK properties VBI to read exact single-filter reason code byte.
 		rem_b := body.len - 2
 		mut ph := []u8{len: if rem_b < 4 { rem_b } else { 4 }, cap: 4}
 		for i := 0; i < ph.len; i++ {
@@ -668,26 +755,38 @@ fn mqtt_tcp_subscribe_cb(self voidptr, mut ctx bctx.Context, filter string, qos 
 			if body.cap > 0 {
 				unsafe { body.free() }
 			}
+			tcp_close(mut st.sock)
 			return err
 		}
 		unsafe { ph.free() }
 		rc_off := 2 + vn + int(plen)
-		if rc_off >= body.len {
+		if rc_off + 1 != body.len {
 			if body.cap > 0 {
 				unsafe { body.free() }
 			}
-			return errors.new_literal(err_protocol, .corrupt, 'truncated SUBACK reason code')
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_protocol, .corrupt, 'malformed SUBACK reason code cardinality')
 		}
 		rc := body[rc_off]
 		if body.cap > 0 {
 			unsafe { body.free() }
 		}
+		if rc > qos_b && rc < 0x80 {
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_protocol, .corrupt, 'mqtt SUBACK granted QoS exceeds requested QoS')
+		}
 		return match rc {
-			0 { mqtt.Qos.at_most_once_0 }
-			1 { mqtt.Qos.at_least_once_1 }
-			2 { mqtt.Qos.exactly_once_protocol_2 }
+			0 {
+				mqtt.Qos.at_most_once_0
+			}
+			1 {
+				mqtt.Qos.at_least_once_1
+			}
 			else {
-				errors.new_literal(err_protocol, .unavailable, 'mqtt broker rejected SUBSCRIBE')
+				if rc < 0x80 {
+					tcp_close(mut st.sock)
+				}
+				errors.new_literal(err_protocol, .unavailable, 'mqtt broker rejected or granted unsupported QoS in SUBSCRIBE')
 			}
 		}
 	}
@@ -703,6 +802,10 @@ fn mqtt_tcp_unsubscribe_cb(self voidptr, mut ctx bctx.Context, filter string) ! 
 	}
 	if !st.sock.is_valid() {
 		return errors.new_literal(err_not_connected, .closed, 'mqtt tcp transport not connected')
+	}
+	if filter == '' || filter.len > int(max_u16)
+		|| (st.limits.max_topic_bytes > 0 && filter.len > st.limits.max_topic_bytes) {
+		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'mqtt unsubscribe filter exceeds limits')
 	}
 	pid := alloc_packet_id(mut st)
 	rem := u32(2 + 1 + 2 + filter.len)
@@ -729,8 +832,19 @@ fn mqtt_tcp_unsubscribe_cb(self voidptr, mut ctx bctx.Context, filter string) ! 
 		return err
 	}
 
+	wait_start := mono_now_ns()
+	wait_budget := u64(st.cfg.io_timeout_ms) * u64(1_000_000)
 	for {
-		hdr, body := read_mqtt_packet(st.sock, st.limits, st.cfg.io_timeout_ms) or {
+		ctx.check() or {
+			tcp_close(mut st.sock)
+			return err
+		}
+		rem_ms := remaining_deadline_ms(wait_start, wait_budget)
+		if rem_ms <= 0 {
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP unsubscribe deadline exceeded')
+		}
+		hdr, body := read_mqtt_packet(st.sock, st.limits, rem_ms) or {
 			tcp_close(mut st.sock)
 			return err
 		}
@@ -768,7 +882,7 @@ fn mqtt_tcp_unsubscribe_cb(self voidptr, mut ctx bctx.Context, filter string) ! 
 		}
 		unsafe { ph.free() }
 		rc_off := 2 + vn + int(plen)
-		if rc_off >= body.len || body[rc_off] >= 0x80 {
+		if rc_off + 1 != body.len || (body[rc_off] != 0x00 && body[rc_off] != 0x11) {
 			if body.cap > 0 {
 				unsafe { body.free() }
 			}
@@ -815,9 +929,19 @@ fn mqtt_tcp_publish_checked_cb(self voidptr, mut ctx bctx.Context, msg &mqtt.Mes
 		return 0
 	}
 	// Hold execution (and Client.max_inflight slot) until matching PUBACK completes.
+	wait_start := mono_now_ns()
+	wait_budget := u64(st.cfg.io_timeout_ms) * u64(1_000_000)
 	for {
-		ctx.check()!
-		hdr, body := read_mqtt_packet(st.sock, st.limits, st.cfg.io_timeout_ms) or {
+		ctx.check() or {
+			tcp_close(mut st.sock)
+			return err
+		}
+		rem_ms := remaining_deadline_ms(wait_start, wait_budget)
+		if rem_ms <= 0 {
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP puback deadline exceeded')
+		}
+		hdr, body := read_mqtt_packet(st.sock, st.limits, rem_ms) or {
 			tcp_close(mut st.sock)
 			return err
 		}
@@ -834,14 +958,41 @@ fn mqtt_tcp_publish_checked_cb(self voidptr, mut ctx bctx.Context, msg &mqtt.Mes
 			continue
 		}
 		if hdr.packet_type == .puback && body.len >= 2 && get_u16_be(body, 0) == pid {
+			if body.len >= 4 {
+				rem_p := body.len - 3
+				mut pph := []u8{len: if rem_p < 4 { rem_p } else { 4 }, cap: 4}
+				for i := 0; i < pph.len; i++ {
+					pph[i] = body[3 + i]
+				}
+				p_plen, p_vn := mqtt.decode_vbi(pph) or {
+					unsafe { pph.free() }
+					if body.cap > 0 {
+						unsafe { body.free() }
+					}
+					tcp_close(mut st.sock)
+					return err
+				}
+				unsafe { pph.free() }
+				if 3 + p_vn + int(p_plen) != body.len {
+					if body.cap > 0 {
+						unsafe { body.free() }
+					}
+					tcp_close(mut st.sock)
+					return errors.new_literal(err_protocol, .corrupt, 'malformed PUBACK properties length')
+				}
+			}
 			rc := if body.len >= 3 { body[2] } else { u8(0) }
 			if body.cap > 0 {
 				unsafe { body.free() }
 			}
-			if rc >= 0x80 {
-				return errors.new_literal(err_protocol, .unavailable, 'mqtt broker rejected PUBLISH in PUBACK')
+			if rc == 0x00 || rc == 0x10 {
+				return pid
 			}
-			return pid
+			if rc < 0x80 {
+				tcp_close(mut st.sock)
+				return errors.new_literal(err_protocol, .corrupt, 'invalid PUBACK reason code')
+			}
+			return errors.new_literal(err_protocol, .unavailable, 'mqtt broker rejected PUBLISH in PUBACK')
 		}
 		if body.cap > 0 {
 			unsafe { body.free() }
@@ -876,14 +1027,21 @@ fn mqtt_tcp_receive_cb(self voidptr, mut ctx bctx.Context, limits mqtt.MqttLimit
 	if !st.sock.is_valid() {
 		return errors.new_literal(err_not_connected, .closed, 'mqtt tcp transport not connected')
 	}
+	wait_start := mono_now_ns()
+	wait_budget := u64(st.cfg.io_timeout_ms) * u64(1_000_000)
 	for {
 		ctx.check()!
-		hdr, body := read_mqtt_packet(st.sock, limits, st.cfg.io_timeout_ms) or {
+		rem_ms := remaining_deadline_ms(wait_start, wait_budget)
+		if rem_ms <= 0 {
+			tcp_close(mut st.sock)
+			return errors.new_literal(err_timeout, .timeout, 'loopback TCP receive deadline exceeded')
+		}
+		hdr, body := read_mqtt_packet(st.sock, limits, rem_ms) or {
 			tcp_close(mut st.sock)
 			return err
 		}
 		if hdr.packet_type == .publish {
-			mut msg := decode_publish_body(hdr, body) or {
+			mut msg := decode_publish_body(hdr, body, limits) or {
 				if body.cap > 0 {
 					unsafe { body.free() }
 				}

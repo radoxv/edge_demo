@@ -30,6 +30,7 @@ pub fn (c BrokerConfig) validate() ! {
 struct BrokerClient {
 mut:
 	active    bool
+	connected bool
 	sock      LoopbackSock
 	subs      []string
 	sub_qoses []mqtt.Qos
@@ -47,6 +48,7 @@ fn (mut bc BrokerClient) reset() {
 	bc.subs = []string{}
 	bc.sub_qoses = []mqtt.Qos{}
 	bc.active = false
+	bc.connected = false
 	bc.next_pid = 1
 }
 
@@ -183,11 +185,144 @@ fn broker_send_pingresp(sock LoopbackSock) ! {
 	tcp_write_all(sock, pkt)!
 }
 
-fn broker_handle_subscribe(mut cli BrokerClient, body []u8, max_subs int) ! {
+fn broker_validate_connect(body []u8) ! {
+	// MQTT 5.0 CONNECT variable header: "MQTT"(6B) + level(1B) + flags(1B) + keepalive(2B) + props VBI(>=1B) + client_id len(2B) >= 13B.
+	if body.len < 13 {
+		return errors.new_literal(err_protocol, .corrupt, 'truncated broker CONNECT')
+	}
+	if get_u16_be(body, 0) != 4 || body[2] != `M` || body[3] != `Q` || body[4] != `T`
+		|| body[5] != `T` || body[6] != 5 {
+		return errors.new_literal(err_protocol, .corrupt, 'unsupported MQTT protocol name or version in CONNECT')
+	}
+	// Reserved bit 0 must be 0; loopback broker does not accept Will or Username/Password flags.
+	conn_flags := body[7]
+	if (conn_flags & 0xfd) != 0 {
+		return errors.new_literal(err_protocol, .corrupt, 'unsupported or invalid MQTT CONNECT flags')
+	}
+	rem_p := body.len - 10
+	mut ph := []u8{len: if rem_p < 4 { rem_p } else { 4 }, cap: 4}
+	for i := 0; i < ph.len; i++ {
+		ph[i] = body[10 + i]
+	}
+	plen, vn := mqtt.decode_vbi(ph) or {
+		unsafe { ph.free() }
+		return err
+	}
+	unsafe { ph.free() }
+	pos := 10 + vn + int(plen)
+	if body.len - pos < 2 {
+		return errors.new_literal(err_protocol, .corrupt, 'truncated broker CONNECT client_id length')
+	}
+	clen := int(get_u16_be(body, pos))
+	if clen == 0 || pos + 2 + clen != body.len {
+		return errors.new_literal(err_protocol, .corrupt, 'malformed broker CONNECT client_id payload')
+	}
+	cid := decode_mqtt_str_owned(body, pos + 2, clen)
+	valid_cid := is_valid_mqtt_utf8(cid)
+	unsafe { cid.free() }
+	if !valid_cid {
+		return errors.new_literal(err_protocol, .corrupt, 'invalid UTF-8 client_id in broker CONNECT')
+	}
+}
+
+fn is_valid_mqtt_utf8(s string) bool {
+	mut i := 0
+	for i < s.len {
+		b0 := s[i]
+		if b0 < 0x80 {
+			// MQTT 5.0 §1.5.4 forbids U+0000..U+001F and U+007F.
+			if b0 < 0x20 || b0 == 0x7f {
+				return false
+			}
+			i++
+		} else if (b0 & 0xe0) == 0xc0 {
+			if s.len - i < 2 {
+				return false
+			}
+			b1 := s[i + 1]
+			if (b1 & 0xc0) != 0x80 {
+				return false
+			}
+			cp := (u32(b0 & 0x1f) << 6) | u32(b1 & 0x3f)
+			// Reject overlong (< 0x80) and C1 control chars U+0080..U+009F.
+			if cp < 0xa0 {
+				return false
+			}
+			i += 2
+		} else if (b0 & 0xf0) == 0xe0 {
+			if s.len - i < 3 {
+				return false
+			}
+			b1 := s[i + 1]
+			b2 := s[i + 2]
+			if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+				return false
+			}
+			cp := (u32(b0 & 0x0f) << 12) | (u32(b1 & 0x3f) << 6) | u32(b2 & 0x3f)
+			if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) || cp == 0xfffe || cp == 0xffff {
+				return false
+			}
+			i += 3
+		} else if (b0 & 0xf8) == 0xf0 {
+			if s.len - i < 4 {
+				return false
+			}
+			b1 := s[i + 1]
+			b2 := s[i + 2]
+			b3 := s[i + 3]
+			if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+				return false
+			}
+			cp := (u32(b0 & 0x07) << 18) | (u32(b1 & 0x3f) << 12) | (u32(b2 & 0x3f) << 6) | u32(b3 & 0x3f)
+			if cp < 0x10000 || cp > 0x10ffff || (cp & 0xffff) >= 0xfffe {
+				return false
+			}
+			i += 4
+		} else {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_valid_mqtt_filter(f string) bool {
+	if f == '' || !is_valid_mqtt_utf8(f) {
+		return false
+	}
+	// Reject shared subscriptions ($share/...) since supports_shared_subs == false.
+	if f.len >= 7 && f[0] == `$` && f[1] == `s` && f[2] == `h` && f[3] == `a` && f[4] == `r`
+		&& f[5] == `e` && f[6] == `/` {
+		return false
+	}
+	for i := 0; i < f.len; i++ {
+		c := f[i]
+		if c == `#` {
+			if i != f.len - 1 {
+				return false
+			}
+			if i > 0 && f[i - 1] != `/` {
+				return false
+			}
+		} else if c == `+` {
+			if i > 0 && f[i - 1] != `/` {
+				return false
+			}
+			if i + 1 < f.len && f[i + 1] != `/` {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+fn broker_handle_subscribe(mut cli BrokerClient, body []u8, max_subs int, max_topic_bytes int) ! {
 	if body.len < 6 {
 		return errors.new_literal(err_protocol, .corrupt, 'truncated broker SUBSCRIBE')
 	}
 	pid := get_u16_be(body, 0)
+	if pid == 0 {
+		return errors.new_literal(err_protocol, .corrupt, 'broker SUBSCRIBE requires non-zero packet_id')
+	}
 	rem_b := body.len - 2
 	mut ph := []u8{len: if rem_b < 4 { rem_b } else { 4 }, cap: 4}
 	for i := 0; i < ph.len; i++ {
@@ -204,12 +339,23 @@ fn broker_handle_subscribe(mut cli BrokerClient, body []u8, max_subs int) ! {
 	}
 	flen := int(get_u16_be(body, pos))
 	pos += 2
-	if flen == 0 || body.len - pos < flen + 1 {
-		return errors.new_literal(err_protocol, .corrupt, 'truncated broker SUBSCRIBE filter bytes')
+	if flen == 0 || body.len - pos < flen + 1 || pos + flen + 1 != body.len {
+		return errors.new_literal(err_protocol, .corrupt, 'invalid broker SUBSCRIBE filter length')
 	}
-	filter := decode_mqtt_str_owned(body, pos, flen)
+	if max_topic_bytes > 0 && flen > max_topic_bytes {
+		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'broker SUBSCRIBE filter exceeds max_topic_bytes')
+	}
 	opts := body[pos + flen]
 	qos_b := opts & 0x03
+	retain_handling := (opts >> 4) & 0x03
+	if qos_b == 3 || retain_handling == 3 || (opts & 0xc0) != 0 {
+		return errors.new_literal(err_protocol, .corrupt, 'malformed broker SUBSCRIBE options')
+	}
+	filter := decode_mqtt_str_owned(body, pos, flen)
+	if !is_valid_mqtt_filter(filter) {
+		unsafe { filter.free() }
+		return errors.new_literal(err_protocol, .corrupt, 'invalid MQTT topic filter in SUBSCRIBE')
+	}
 	granted := match qos_b {
 		0 { mqtt.Qos.at_most_once_0 }
 		1 { mqtt.Qos.at_least_once_1 }
@@ -238,11 +384,14 @@ fn broker_handle_subscribe(mut cli BrokerClient, body []u8, max_subs int) ! {
 	broker_send_suback(cli.sock, pid, granted_b)!
 }
 
-fn broker_handle_unsubscribe(mut cli BrokerClient, body []u8) ! {
+fn broker_handle_unsubscribe(mut cli BrokerClient, body []u8, max_topic_bytes int) ! {
 	if body.len < 5 {
 		return errors.new_literal(err_protocol, .corrupt, 'truncated broker UNSUBSCRIBE')
 	}
 	pid := get_u16_be(body, 0)
+	if pid == 0 {
+		return errors.new_literal(err_protocol, .corrupt, 'broker UNSUBSCRIBE requires non-zero packet_id')
+	}
 	rem_b := body.len - 2
 	mut ph := []u8{len: if rem_b < 4 { rem_b } else { 4 }, cap: 4}
 	for i := 0; i < ph.len; i++ {
@@ -259,12 +408,18 @@ fn broker_handle_unsubscribe(mut cli BrokerClient, body []u8) ! {
 	}
 	flen := int(get_u16_be(body, pos))
 	pos += 2
-	if flen == 0 || body.len - pos < flen {
-		return errors.new_literal(err_protocol, .corrupt, 'truncated broker UNSUBSCRIBE filter bytes')
+	if flen == 0 || body.len - pos < flen || pos + flen != body.len {
+		return errors.new_literal(err_protocol, .corrupt, 'invalid broker UNSUBSCRIBE filter length')
+	}
+	if max_topic_bytes > 0 && flen > max_topic_bytes {
+		return errors.new_literal(mqtt.err_limit_exceeded, .limit_exceeded, 'broker UNSUBSCRIBE filter exceeds max_topic_bytes')
 	}
 	filter := decode_mqtt_str_owned(body, pos, flen)
 	defer {
 		unsafe { filter.free() }
+	}
+	if !is_valid_mqtt_filter(filter) {
+		return errors.new_literal(err_protocol, .corrupt, 'invalid MQTT topic filter in UNSUBSCRIBE')
 	}
 	for i := 0; i < cli.subs.len; i++ {
 		if cli.subs[i] == filter {
@@ -427,35 +582,57 @@ fn broker_run_loop(st_in &BrokerState) {
 				clients[i].reset()
 				continue
 			}
+			if !clients[i].connected && hdr.packet_type != .connect {
+				clients[i].reset()
+				if body.cap > 0 {
+					unsafe { body.free() }
+				}
+				continue
+			}
 			match hdr.packet_type {
 				.connect {
-					broker_send_connack(clients[i].sock) or {
+					if clients[i].connected {
+						clients[i].reset()
+					} else if _ := broker_validate_connect(body) {
+						broker_send_connack(clients[i].sock) or {
+							errors.destroy_error(err)
+							clients[i].reset()
+						}
+						if clients[i].active {
+							clients[i].connected = true
+						}
+					} else {
 						errors.destroy_error(err)
 						clients[i].reset()
 					}
 				}
 				.subscribe {
-					broker_handle_subscribe(mut clients[i], body, max_s) or {
+					broker_handle_subscribe(mut clients[i], body, max_s, st.cfg.limits.max_topic_bytes) or {
 						errors.destroy_error(err)
 						clients[i].reset()
 					}
 				}
 				.unsubscribe {
-					broker_handle_unsubscribe(mut clients[i], body) or {
+					broker_handle_unsubscribe(mut clients[i], body, st.cfg.limits.max_topic_bytes) or {
 						errors.destroy_error(err)
 						clients[i].reset()
 					}
 				}
 				.publish {
-					if mut msg := decode_publish_body(hdr, body) {
-						broker_fanout_publish(mut clients, &msg, st)
-						if msg.qos == .at_least_once_1 && msg.packet_id > 0 {
-							send_puback(clients[i].sock, msg.packet_id) or {
-								errors.destroy_error(err)
-								clients[i].reset()
+					if mut msg := decode_publish_body(hdr, body, st.cfg.limits) {
+						if msg.qos == .exactly_once_protocol_2 {
+							msg.destroy()
+							clients[i].reset()
+						} else {
+							broker_fanout_publish(mut clients, &msg, st)
+							if msg.qos == .at_least_once_1 && msg.packet_id > 0 {
+								send_puback(clients[i].sock, msg.packet_id) or {
+									errors.destroy_error(err)
+									clients[i].reset()
+								}
 							}
+							msg.destroy()
 						}
-						msg.destroy()
 					} else {
 						errors.destroy_error(err)
 						clients[i].reset()

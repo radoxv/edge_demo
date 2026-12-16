@@ -11,6 +11,7 @@ $if !windows {
 	#include <sys/socket.h>
 	#include <netinet/in.h>
 	#include <netinet/tcp.h>
+	#include <fcntl.h>
 	#include <poll.h>
 	#include <unistd.h>
 	#include <errno.h>
@@ -45,6 +46,7 @@ $if !windows {
 	fn C.send(sockfd i32, buf voidptr, len uint, flags i32) C.ptrdiff_t
 	fn C.recv(sockfd i32, buf voidptr, len uint, flags i32) C.ptrdiff_t
 	fn C.poll(fds &C.pollfd, nfds u64, timeout i32) i32
+	fn C.fcntl(fd i32, cmd i32, arg i32) i32
 	fn C.close(fd i32) i32
 	fn C.htons(hostshort u16) u16
 	fn C.ntohs(netshort u16) u16
@@ -69,7 +71,6 @@ $if !windows {
 		sin_zero   [8]u8
 	}
 
-	fn C.WSAStartup(wVersionRequired u16, lpWSAData voidptr) i32
 	fn C.socket(af i32, typ i32, protocol i32) u64
 	fn C.setsockopt(s u64, level i32, optname i32, optval &char, optlen i32) i32
 	fn C.bind(s u64, name voidptr, namelen i32) i32
@@ -79,6 +80,10 @@ $if !windows {
 	fn C.getsockname(s u64, name voidptr, namelen &i32) i32
 	fn C.send(s u64, buf &char, len i32, flags i32) i32
 	fn C.recv(s u64, buf &char, len i32, flags i32) i32
+	fn C.edge_demo_win_sock_init() i32
+	fn C.edge_demo_win_is_invalid_sock(sock u64) i32
+	fn C.edge_demo_win_set_nonblocking(sock u64) i32
+	fn C.edge_demo_win_would_block() i32
 	fn C.edge_demo_win_poll_sock(sock u64, writable i32, timeout_ms i32) i32
 	fn C.closesocket(s u64) i32
 	fn C.htons(hostshort u16) u16
@@ -99,10 +104,24 @@ fn (s LoopbackSock) is_valid() bool {
 	return s.valid
 }
 
-fn ensure_sockets_init() {
+fn ensure_sockets_init() ! {
 	$if windows {
-		mut wsa := [512]u8{}
-		_ = C.WSAStartup(u16(0x0202), voidptr(&wsa[0]))
+		if C.edge_demo_win_sock_init() != 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to initialize Winsock2')
+		}
+	}
+}
+
+fn set_sock_nonblocking(sock LoopbackSock) ! {
+	$if !windows {
+		flags := C.fcntl(sock.fd_nix, C.F_GETFL, 0)
+		if flags < 0 || C.fcntl(sock.fd_nix, C.F_SETFL, flags | C.O_NONBLOCK) < 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to set socket nonblocking')
+		}
+	} $else {
+		if C.edge_demo_win_set_nonblocking(sock.sock_win) != 0 {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to set socket nonblocking')
+		}
 	}
 }
 
@@ -142,7 +161,7 @@ fn tcp_close(mut sock LoopbackSock) {
 }
 
 fn tcp_listen_loopback(port u16) !(LoopbackSock, u16) {
-	ensure_sockets_init()
+	ensure_sockets_init()!
 	mut addr := make_loopback_addr(port)
 	$if !windows {
 		fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
@@ -166,14 +185,18 @@ fn tcp_listen_loopback(port u16) !(LoopbackSock, u16) {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to query bound loopback port')
 		}
 		bound_port := C.ntohs(bound.sin_port)
-		return LoopbackSock{
+		lsock := LoopbackSock{
 			fd_nix: fd
 			valid:  true
-		}, bound_port
+		}
+		set_sock_nonblocking(lsock) or {
+			_ = C.close(fd)
+			return err
+		}
+		return lsock, bound_port
 	} $else {
-		invalid := ~u64(0)
 		s := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
-		if s == invalid {
+		if C.edge_demo_win_is_invalid_sock(s) != 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to create loopback listener socket')
 		}
 		mut one := i32(1)
@@ -193,10 +216,15 @@ fn tcp_listen_loopback(port u16) !(LoopbackSock, u16) {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to query bound loopback port')
 		}
 		bound_port := C.ntohs(bound.sin_port)
-		return LoopbackSock{
+		lsock := LoopbackSock{
 			sock_win: s
 			valid:    true
-		}, bound_port
+		}
+		set_sock_nonblocking(lsock) or {
+			_ = C.closesocket(s)
+			return err
+		}
+		return lsock, bound_port
 	}
 }
 
@@ -210,13 +238,34 @@ fn tcp_poll_readable(sock LoopbackSock, timeout_ms i32) !int {
 			events:  i16(C.POLLIN)
 			revents: 0
 		}
+		budget_ns := if timeout_ms > 0 { u64(timeout_ms) * u64(1_000_000) } else { u64(0) }
+		start_ns := if timeout_ms > 0 { time.sys_mono_now() } else { u64(0) }
+		mut wait_ms := if timeout_ms < 0 { i32(0) } else { timeout_ms }
 		for {
-			rc := C.poll(&pfd, 1, timeout_ms)
+			pfd.revents = 0
+			rc := C.poll(&pfd, 1, wait_ms)
 			if rc < 0 {
 				if C.errno == C.EINTR {
+					if timeout_ms > 0 {
+						now_ns := time.sys_mono_now()
+						elapsed := if now_ns >= start_ns { now_ns - start_ns } else { u64(0) }
+						if elapsed >= budget_ns {
+							return 0
+						}
+						rem_ns := budget_ns - elapsed
+						wait_ms = i32((rem_ns + u64(999_999)) / u64(1_000_000))
+					}
 					continue
 				}
 				return errors.new_literal(err_io_failed, .unavailable, 'socket poll failed')
+			}
+			if rc > 0 {
+				if (pfd.revents & i16(C.POLLNVAL)) != 0 {
+					return errors.new_literal(err_io_failed, .unavailable, 'socket descriptor invalid')
+				}
+				if (pfd.revents & i16(C.POLLERR)) != 0 && (pfd.revents & i16(C.POLLIN)) == 0 {
+					return errors.new_literal(err_io_failed, .unavailable, 'socket poll reported error')
+				}
 			}
 			return int(rc)
 		}
@@ -231,45 +280,75 @@ fn tcp_poll_readable(sock LoopbackSock, timeout_ms i32) !int {
 }
 
 fn tcp_accept_loopback(listener LoopbackSock, timeout_ms i32) !(LoopbackSock, bool) {
-	ready := tcp_poll_readable(listener, timeout_ms)!
-	if ready == 0 {
-		return LoopbackSock{}, false
-	}
-	$if !windows {
-		mut cli_addr := C.sockaddr_in{}
-		mut clen := u32(sizeof(C.sockaddr_in))
-		cfd := C.accept(listener.fd_nix, voidptr(&cli_addr), &clen)
-		if cfd < 0 {
+	budget_ns := if timeout_ms > 0 { u64(timeout_ms) * u64(1_000_000) } else { u64(0) }
+	start_ns := if timeout_ms > 0 { time.sys_mono_now() } else { u64(0) }
+	mut wait_ms := if timeout_ms < 0 { i32(0) } else { timeout_ms }
+	for {
+		ready := tcp_poll_readable(listener, wait_ms)!
+		if ready == 0 {
 			return LoopbackSock{}, false
 		}
-		s := LoopbackSock{
-			fd_nix: cfd
-			valid:  true
+		$if !windows {
+			mut cli_addr := C.sockaddr_in{}
+			mut clen := u32(sizeof(C.sockaddr_in))
+			cfd := C.accept(listener.fd_nix, voidptr(&cli_addr), &clen)
+			if cfd < 0 {
+				if (C.errno == C.EINTR || C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK)
+					&& timeout_ms > 0 {
+					rem_ms := remaining_deadline_ms(start_ns, budget_ns)
+					if rem_ms <= 0 {
+						return LoopbackSock{}, false
+					}
+					wait_ms = rem_ms
+					continue
+				}
+				return LoopbackSock{}, false
+			}
+			mut s := LoopbackSock{
+				fd_nix: cfd
+				valid:  true
+			}
+			set_tcp_nodelay(s)
+			set_sock_nonblocking(s) or {
+				tcp_close(mut s)
+				return err
+			}
+			return s, true
+		} $else {
+			mut cli_addr := C.sockaddr_in{}
+			mut clen := i32(sizeof(C.sockaddr_in))
+			cs := C.accept(listener.sock_win, voidptr(&cli_addr), &clen)
+			if C.edge_demo_win_is_invalid_sock(cs) != 0 {
+				if C.edge_demo_win_would_block() != 0 && timeout_ms > 0 {
+					rem_ms := remaining_deadline_ms(start_ns, budget_ns)
+					if rem_ms <= 0 {
+						return LoopbackSock{}, false
+					}
+					wait_ms = rem_ms
+					continue
+				}
+				return LoopbackSock{}, false
+			}
+			mut s := LoopbackSock{
+				sock_win: cs
+				valid:    true
+			}
+			set_tcp_nodelay(s)
+			set_sock_nonblocking(s) or {
+				tcp_close(mut s)
+				return err
+			}
+			return s, true
 		}
-		set_tcp_nodelay(s)
-		return s, true
-	} $else {
-		invalid := ~u64(0)
-		mut cli_addr := C.sockaddr_in{}
-		mut clen := i32(sizeof(C.sockaddr_in))
-		cs := C.accept(listener.sock_win, voidptr(&cli_addr), &clen)
-		if cs == invalid {
-			return LoopbackSock{}, false
-		}
-		s := LoopbackSock{
-			sock_win: cs
-			valid:    true
-		}
-		set_tcp_nodelay(s)
-		return s, true
 	}
+	return LoopbackSock{}, false
 }
 
 fn tcp_dial_loopback(port u16) !LoopbackSock {
 	if port == 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'loopback TCP port must be positive')
 	}
-	ensure_sockets_init()
+	ensure_sockets_init()!
 	mut addr := make_loopback_addr(port)
 	$if !windows {
 		fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
@@ -280,27 +359,34 @@ fn tcp_dial_loopback(port u16) !LoopbackSock {
 			_ = C.close(fd)
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to connect to loopback TCP port')
 		}
-		s := LoopbackSock{
+		mut s := LoopbackSock{
 			fd_nix: fd
 			valid:  true
 		}
 		set_tcp_nodelay(s)
+		set_sock_nonblocking(s) or {
+			tcp_close(mut s)
+			return err
+		}
 		return s
 	} $else {
-		invalid := ~u64(0)
 		s := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
-		if s == invalid {
+		if C.edge_demo_win_is_invalid_sock(s) != 0 {
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to create loopback client socket')
 		}
 		if C.connect(s, voidptr(&addr), i32(sizeof(C.sockaddr_in))) != 0 {
 			_ = C.closesocket(s)
 			return errors.new_literal(err_io_failed, .unavailable, 'failed to connect to loopback TCP port')
 		}
-		res := LoopbackSock{
+		mut res := LoopbackSock{
 			sock_win: s
 			valid:    true
 		}
 		set_tcp_nodelay(res)
+		set_sock_nonblocking(res) or {
+			tcp_close(mut res)
+			return err
+		}
 		return res
 	}
 }
@@ -315,13 +401,35 @@ fn tcp_poll_writable(sock LoopbackSock, timeout_ms i32) !int {
 			events:  i16(C.POLLOUT)
 			revents: 0
 		}
+		budget_ns := if timeout_ms > 0 { u64(timeout_ms) * u64(1_000_000) } else { u64(0) }
+		start_ns := if timeout_ms > 0 { time.sys_mono_now() } else { u64(0) }
+		mut wait_ms := if timeout_ms < 0 { i32(0) } else { timeout_ms }
 		for {
-			rc := C.poll(&pfd, 1, timeout_ms)
+			pfd.revents = 0
+			rc := C.poll(&pfd, 1, wait_ms)
 			if rc < 0 {
 				if C.errno == C.EINTR {
+					if timeout_ms > 0 {
+						now_ns := time.sys_mono_now()
+						elapsed := if now_ns >= start_ns { now_ns - start_ns } else { u64(0) }
+						if elapsed >= budget_ns {
+							return 0
+						}
+						rem_ns := budget_ns - elapsed
+						wait_ms = i32((rem_ns + u64(999_999)) / u64(1_000_000))
+					}
 					continue
 				}
 				return errors.new_literal(err_io_failed, .unavailable, 'socket write poll failed')
+			}
+			if rc > 0 {
+				if (pfd.revents & i16(C.POLLNVAL)) != 0 {
+					return errors.new_literal(err_io_failed, .unavailable, 'socket descriptor invalid')
+				}
+				if (pfd.revents & i16(C.POLLERR | C.POLLHUP)) != 0
+					&& (pfd.revents & i16(C.POLLOUT)) == 0 {
+					return errors.new_literal(err_io_failed, .unavailable, 'socket write poll reported error')
+				}
 			}
 			return int(rc)
 		}
@@ -345,14 +453,17 @@ fn tcp_read_exact(sock LoopbackSock, mut dst []u8, offset int, count int, timeou
 	if offset < 0 || count < 0 || offset > dst.len || count > dst.len - offset {
 		return errors.new_literal(err_limit_exceeded, .invalid_input, 'tcp_read_exact out of bounds')
 	}
+	if timeout_ms <= 0 {
+		return errors.new_literal(err_timeout, .timeout, 'loopback TCP read deadline exceeded')
+	}
 	// Enforce a single monotonic absolute deadline across all partial reads (Adv-M7).
-	budget_ns := if timeout_ms > 0 { u64(timeout_ms) * u64(1_000_000) } else { u64(0) }
+	budget_ns := u64(timeout_ms) * u64(1_000_000)
 	start_ns := time.sys_mono_now()
 	mut got := 0
 	for got < count {
 		now_ns := time.sys_mono_now()
 		elapsed := if now_ns >= start_ns { now_ns - start_ns } else { u64(0) }
-		if elapsed > budget_ns {
+		if elapsed >= budget_ns {
 			return errors.new_literal(err_timeout, .timeout, 'loopback TCP read deadline exceeded')
 		}
 		rem_ns := budget_ns - elapsed
@@ -366,7 +477,7 @@ fn tcp_read_exact(sock LoopbackSock, mut dst []u8, offset int, count int, timeou
 			ptr := unsafe { voidptr(&dst[offset + got]) }
 			n := C.recv(sock.fd_nix, ptr, uint(rem), 0)
 			if n < 0 {
-				if C.errno == C.EINTR {
+				if C.errno == C.EINTR || C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
 					continue
 				}
 				return errors.new_literal(err_io_failed, .unavailable, 'loopback TCP recv failed')
@@ -377,8 +488,12 @@ fn tcp_read_exact(sock LoopbackSock, mut dst []u8, offset int, count int, timeou
 			got += int(n)
 		} $else {
 			ptr := unsafe { &char(&dst[offset + got]) }
-			n := C.recv(sock.sock_win, ptr, i32(rem), 0)
+			chunk := if rem > int(max_i32) { i32(max_i32) } else { i32(rem) }
+			n := C.recv(sock.sock_win, ptr, chunk, 0)
 			if n < 0 {
+				if C.edge_demo_win_would_block() != 0 {
+					continue
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'loopback TCP recv failed')
 			}
 			if n == 0 {
@@ -399,7 +514,7 @@ fn tcp_write_all_bounded(sock LoopbackSock, src []u8, timeout_ms i32) ! {
 	for sent < src.len {
 		now_ns := time.sys_mono_now()
 		elapsed := if now_ns >= start_ns { now_ns - start_ns } else { u64(0) }
-		if elapsed > budget_ns {
+		if elapsed >= budget_ns {
 			return errors.new_literal(err_timeout, .timeout, 'loopback TCP write deadline exceeded')
 		}
 		rem_ns := budget_ns - elapsed
@@ -417,7 +532,7 @@ fn tcp_write_all_bounded(sock LoopbackSock, src []u8, timeout_ms i32) ! {
 			}
 			n := C.send(sock.fd_nix, ptr, uint(rem), flags)
 			if n < 0 {
-				if C.errno == C.EINTR {
+				if C.errno == C.EINTR || C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
 					continue
 				}
 				return errors.new_literal(err_io_failed, .unavailable, 'loopback TCP send failed')
@@ -428,9 +543,16 @@ fn tcp_write_all_bounded(sock LoopbackSock, src []u8, timeout_ms i32) ! {
 			sent += int(n)
 		} $else {
 			ptr := unsafe { &char(&src[sent]) }
-			n := C.send(sock.sock_win, ptr, i32(rem), 0)
-			if n <= 0 {
+			chunk := if rem > int(max_i32) { i32(max_i32) } else { i32(rem) }
+			n := C.send(sock.sock_win, ptr, chunk, 0)
+			if n < 0 {
+				if C.edge_demo_win_would_block() != 0 {
+					continue
+				}
 				return errors.new_literal(err_io_failed, .unavailable, 'loopback TCP send failed')
+			}
+			if n == 0 {
+				return errors.new_literal(err_not_connected, .closed, 'loopback TCP write returned 0')
 			}
 			sent += int(n)
 		}
@@ -439,4 +561,21 @@ fn tcp_write_all_bounded(sock LoopbackSock, src []u8, timeout_ms i32) ! {
 
 fn tcp_write_all(sock LoopbackSock, src []u8) ! {
 	tcp_write_all_bounded(sock, src, 2000)!
+}
+
+fn mono_now_ns() u64 {
+	return time.sys_mono_now()
+}
+
+// remaining_deadline_ms returns remaining positive milliseconds until start_ns + budget_ns,
+// or 0 once the deadline has elapsed (plain i32 return avoids V 0.5.3 !i32 memdup under -gc none).
+fn remaining_deadline_ms(start_ns u64, budget_ns u64) i32 {
+	now_ns := time.sys_mono_now()
+	elapsed := if now_ns >= start_ns { now_ns - start_ns } else { u64(0) }
+	if elapsed >= budget_ns {
+		return 0
+	}
+	rem_ns := budget_ns - elapsed
+	rem_ms := i32((rem_ns + u64(999_999)) / u64(1_000_000))
+	return if rem_ms > 0 { rem_ms } else { i32(1) }
 }

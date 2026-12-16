@@ -79,18 +79,56 @@ class PythonMqtt5Broker:
         self._srv.setblocking(False)
         self.port: int = self._srv.getsockname()[1]
         self._stop = threading.Event()
+        self._sub_cond = threading.Condition()
+        self._sub_seq = 0
+        self._filter_seq: dict[str, int] = {}
         self._clients: dict[socket.socket, dict] = {}
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._srv, selectors.EVENT_READ)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def filter_seq(self, topic_filter: str) -> int:
+        with self._sub_cond:
+            return self._filter_seq.get(topic_filter, 0)
+
+    def wait_for_subscriber(
+        self,
+        topic_filter: str,
+        min_seq: int,
+        proc: subprocess.Popen,
+        timeout: float = 5.0,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        with self._sub_cond:
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"consumer exited early (rc={proc.returncode}) before subscribing to {topic_filter}"
+                    )
+                if any(
+                    st["subs"].get(topic_filter, (0, 0))[1] > min_seq
+                    for st in self._clients.values()
+                ):
+                    if proc.poll() is None:
+                        return
+                    raise RuntimeError(
+                        f"consumer exited early (rc={proc.returncode}) right after subscribing to {topic_filter}"
+                    )
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"timed out waiting for subscriber {topic_filter} on loopback broker"
+                    )
+                self._sub_cond.wait(timeout=min(rem, 0.05))
+
     def _drop(self, sock: socket.socket) -> None:
         try:
             self._sel.unregister(sock)
         except Exception:
             pass
-        self._clients.pop(sock, None)
+        with self._sub_cond:
+            self._clients.pop(sock, None)
         try:
             sock.close()
         except Exception:
@@ -103,9 +141,13 @@ class PythonMqtt5Broker:
             self._drop(sock)
 
     def _fanout(self, topic: str, qos: int, retain: bool, resp_topic: str, payload: bytes) -> None:
-        for csock, st in list(self._clients.items()):
+        with self._sub_cond:
+            clients_snapshot = list(self._clients.items())
+        for csock, st in clients_snapshot:
             matched_qos = None
-            for flt, sub_qos in st["subs"].items():
+            with self._sub_cond:
+                subs_snapshot = list(st["subs"].items())
+            for flt, (sub_qos, _) in subs_snapshot:
                 if topic_matches(flt, topic):
                     cand = min(qos, sub_qos)
                     matched_qos = cand if matched_qos is None else max(matched_qos, cand)
@@ -147,7 +189,11 @@ class PythonMqtt5Broker:
             pos += 2
             flt = body[pos:pos + flen].decode("utf-8")
             qos = body[pos + flen] & 0x03
-            st["subs"][flt] = min(qos, 1)
+            with self._sub_cond:
+                self._sub_seq += 1
+                st["subs"][flt] = (min(qos, 1), self._sub_seq)
+                self._filter_seq[flt] = self._sub_seq
+                self._sub_cond.notify_all()
             self._send(sock, struct.pack("!BBHBB", 0x90, 4, pid, 0, min(qos, 1)))
         elif ptype == 10:  # UNSUBSCRIBE -> UNSUBACK
             pid = struct.unpack("!H", body[:2])[0]
@@ -158,7 +204,8 @@ class PythonMqtt5Broker:
             flen = struct.unpack("!H", body[pos:pos + 2])[0]
             pos += 2
             flt = body[pos:pos + flen].decode("utf-8")
-            st["subs"].pop(flt, None)
+            with self._sub_cond:
+                st["subs"].pop(flt, None)
             self._send(sock, struct.pack("!BBHBB", 0xB0, 4, pid, 0, 0))
         elif ptype == 3:  # PUBLISH
             qos = (flags >> 1) & 0x03
@@ -222,7 +269,8 @@ class PythonMqtt5Broker:
                         csock, _ = self._srv.accept()
                         csock.setblocking(False)
                         csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        self._clients[csock] = {"buf": bytearray(), "subs": {}, "next_pid": 1}
+                        with self._sub_cond:
+                            self._clients[csock] = {"buf": bytearray(), "subs": {}, "next_pid": 1}
                         self._sel.register(csock, selectors.EVENT_READ)
                     except Exception:
                         pass
@@ -275,8 +323,12 @@ def start_broker(work_dir: Path) -> tuple[str, int, object]:
         port = sock.getsockname()[1]
         sock.close()
         conf = work_dir / "mosquitto.conf"
+        log_path = work_dir / "mosquitto.log"
         conf.write_text(
-            f"listener {port} 127.0.0.1\nallow_anonymous true\n",
+            f"listener {port} 127.0.0.1\n"
+            "allow_anonymous true\n"
+            f"log_dest file {log_path}\n"
+            "log_type subscribe\n",
             encoding="utf-8",
         )
         proc = subprocess.Popen(
@@ -287,7 +339,7 @@ def start_broker(work_dir: Path) -> tuple[str, int, object]:
         for _ in range(50):
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                    return "mosquitto", port, proc
+                    return "mosquitto", port, (proc, log_path)
             except OSError:
                 time.sleep(0.05)
         proc.terminate()
@@ -297,7 +349,7 @@ def start_broker(work_dir: Path) -> tuple[str, int, object]:
 
 def stop_broker(kind: str, handle: object) -> None:
     if kind == "mosquitto":
-        proc = handle
+        proc, _ = handle
         proc.terminate()
         proc.wait(timeout=3)
     else:
@@ -352,11 +404,61 @@ def run_verify(
     return json.loads(proc.stdout)
 
 
+def terminate_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def current_sub_seq(broker_kind: str, broker_handle: object, topic_filter: str) -> int:
+    if broker_kind == "embedded-python-mqtt5" and isinstance(broker_handle, PythonMqtt5Broker):
+        return broker_handle.filter_seq(topic_filter)
+    if broker_kind == "mosquitto":
+        _, log_path = broker_handle
+        if log_path.exists():
+            return log_path.read_text(encoding="utf-8", errors="replace").count(topic_filter)
+    return 0
+
+
+def wait_consumer_ready(
+    broker_kind: str,
+    broker_handle: object,
+    rx_proc: subprocess.Popen,
+    prev_sub_seq: int,
+) -> None:
+    topic_filter = "edge/events/+"
+    if broker_kind == "embedded-python-mqtt5" and isinstance(broker_handle, PythonMqtt5Broker):
+        broker_handle.wait_for_subscriber(topic_filter, prev_sub_seq, rx_proc, timeout=5.0)
+        return
+    if broker_kind == "mosquitto":
+        _, log_path = broker_handle
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if rx_proc.poll() is not None:
+                raise RuntimeError(
+                    f"consumer exited early (rc={rx_proc.returncode}) before subscribing to {topic_filter}"
+                )
+            if log_path.exists():
+                cur = log_path.read_text(encoding="utf-8", errors="replace").count(topic_filter)
+                if cur > prev_sub_seq and rx_proc.poll() is None:
+                    return
+            time.sleep(0.02)
+        raise TimeoutError(f"timed out waiting for mosquitto subscription to {topic_filter}")
+    raise RuntimeError(f"unsupported broker kind: {broker_kind}")
+
+
 def run_trial(
     sender_bin: Path,
     recv_bin: Path,
     profile: Path,
+    broker_kind: str,
     broker_port: int,
+    broker_handle: object,
     work_dir: Path,
     cut: int,
     max_receipts: int = 0,
@@ -408,39 +510,46 @@ def run_trial(
         assert p.returncode == 99, f"cut 3 expected exit 99, got {p.returncode}"
 
     elif cut in (4, 5):
-        # Start receiver with --cut 4 or --cut 5, then sender relay (sender times out waiting for ack).
+        # Start receiver with --cut 4 or --cut 5, wait for SUBSCRIBE readiness, then sender relay.
+        prev_seq = current_sub_seq(broker_kind, broker_handle, "edge/events/+")
         rx_proc = subprocess.Popen(
             [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
              "--profile", str(profile), "--expect", "1", "--cut", str(cut), *mr_flags],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.15)
-        tx_proc = subprocess.Popen(
-            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
-             "--profile", str(profile)],
-            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        rx_rc = rx_proc.wait(timeout=10)
-        assert rx_rc == 99, f"cut {cut} consumer expected exit 99, got {rx_rc}: {rx_proc.stderr.read()}"
-        # Kill sender waiting on ack (simulating link/worker restart after receiver crash).
-        tx_proc.kill()
-        tx_proc.wait(timeout=5)
+        tx_proc: subprocess.Popen | None = None
+        try:
+            wait_consumer_ready(broker_kind, broker_handle, rx_proc, prev_seq)
+            tx_proc = subprocess.Popen(
+                [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+                 "--profile", str(profile)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            rx_rc = rx_proc.wait(timeout=10)
+            assert rx_rc == 99, f"cut {cut} consumer expected exit 99, got {rx_rc}: {rx_proc.stderr.read()}"
+        finally:
+            terminate_proc(tx_proc)
+            terminate_proc(rx_proc)
 
     elif cut == 6:
         # Normal receive, relay crashes AFTER local confirm!
+        prev_seq = current_sub_seq(broker_kind, broker_handle, "edge/events/+")
         rx_proc = subprocess.Popen(
             [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
              "--profile", str(profile), "--expect", "1", *mr_flags],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.15)
-        p = subprocess.run(
-            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
-             "--profile", str(profile), "--cut", "6"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        assert p.returncode == 99, f"cut 6 expected exit 99, got {p.returncode}"
-        assert rx_proc.wait(timeout=10) == 0
+        try:
+            wait_consumer_ready(broker_kind, broker_handle, rx_proc, prev_seq)
+            p = subprocess.run(
+                [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+                 "--profile", str(profile), "--cut", "6"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            assert p.returncode == 99, f"cut 6 expected exit 99, got {p.returncode}"
+            assert rx_proc.wait(timeout=10) == 0
+        finally:
+            terminate_proc(rx_proc)
 
         # Restart relay after cut 6 -> MUST report delivered=0 (0 re-sends)!
         p2 = subprocess.run(
@@ -456,19 +565,23 @@ def run_trial(
         return
 
     # Recovery phase for cuts 2, 3, 4, 5 (including full-receiver max_receipts=1)!
+    prev_seq = current_sub_seq(broker_kind, broker_handle, "edge/events/+")
     rx_rec = subprocess.Popen(
         [str(recv_bin), "consume", "--store", str(r_dir), "--broker", broker_arg,
          "--profile", str(profile), "--expect", "1", *mr_flags],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    time.sleep(0.15)
-    tx_rec = subprocess.run(
-        [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
-         "--profile", str(profile)],
-        cwd=ROOT, check=True, capture_output=True, text=True, timeout=15,
-    )
-    assert rx_rec.wait(timeout=10) == 0, f"recovery consumer failed: {rx_rec.stderr.read()}"
-    assert "confirmed=1" in tx_rec.stdout, f"expected confirmed=1 on recovery: {tx_rec.stdout}"
+    try:
+        wait_consumer_ready(broker_kind, broker_handle, rx_rec, prev_seq)
+        tx_rec = subprocess.run(
+            [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
+             "--profile", str(profile)],
+            cwd=ROOT, check=True, capture_output=True, text=True, timeout=15,
+        )
+        assert rx_rec.wait(timeout=10) == 0, f"recovery consumer failed: {rx_rec.stderr.read()}"
+        assert "confirmed=1" in tx_rec.stdout, f"expected confirmed=1 on recovery: {tx_rec.stdout}"
+    finally:
+        terminate_proc(rx_rec)
 
     man = run_verify(sender_bin, s_dir, r_dir, profile)
     assert man["counts"]["applied"] == 1, f"cut {cut} expected applied=1, got {man}"
@@ -506,9 +619,19 @@ def main() -> None:
                 for label, cut, mr in scenarios:
                     trial_dir = tmp / f"{s_gc}_{r_gc}_{label}"
                     trial_dir.mkdir(parents=True, exist_ok=True)
-                    run_trial(bins[s_gc], bins[r_gc], profile, broker_port, trial_dir, cut, mr)
+                    run_trial(
+                        bins[s_gc],
+                        bins[r_gc],
+                        profile,
+                        broker_kind,
+                        broker_port,
+                        broker_handle,
+                        trial_dir,
+                        cut,
+                        mr,
+                    )
                     total += 1
-                    print(f"  PASS [{total:02d}/28] sender={s_gc:<7} recv={r_gc:<7} {label}")
+                    print(f"  PASS [{total:02d}/30] sender={s_gc:<7} recv={r_gc:<7} {label}")
 
             # Regression test for Rev-C1 / Adv-M17: external-broker multi-process consume
             # exceeding max_versions_per_key (128) MUST vacuum/checkpoint cleanly + full consume/verify!
@@ -522,18 +645,22 @@ def main() -> None:
                  "--store", str(bulk_s), "--profile", str(profile)],
                 cwd=ROOT, check=True, capture_output=True, text=True,
             )
+            prev_seq = current_sub_seq(broker_kind, broker_handle, "edge/events/+")
             rx_bulk = subprocess.Popen(
                 [str(bins["none"]), "consume", "--store", str(bulk_r), "--broker", broker_arg,
                  "--profile", str(profile), "--expect", "140"],
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            time.sleep(0.15)
-            subprocess.run(
-                [str(bins["none"]), "relay", "--store", str(bulk_s), "--broker", broker_arg,
-                 "--profile", str(profile)],
-                cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
-            )
-            assert rx_bulk.wait(timeout=30) == 0, f"bulk consumer failed: {rx_bulk.stderr.read()}"
+            try:
+                wait_consumer_ready(broker_kind, broker_handle, rx_bulk, prev_seq)
+                subprocess.run(
+                    [str(bins["none"]), "relay", "--store", str(bulk_s), "--broker", broker_arg,
+                     "--profile", str(profile)],
+                    cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
+                )
+                assert rx_bulk.wait(timeout=30) == 0, f"bulk consumer failed: {rx_bulk.stderr.read()}"
+            finally:
+                terminate_proc(rx_bulk)
             # Run offline window consume + strict verify (without --allow-unconsumed)!
             subprocess.run(
                 [str(bins["none"]), "consume", "--store", str(bulk_r), "--profile", str(profile)],
@@ -545,8 +672,28 @@ def main() -> None:
             assert bulk_man["counts"]["pending"] == 0
             assert bulk_man["oracle_matched"] is True
             assert bulk_man["digest_matched"] is True
-            print("  PASS [29/29] sender=none    recv=none    external_broker_140_events_vacuum_and_strict_verify")
-            print(f"[restart_driver] ALL 29 multi-process trials PASSED (broker={broker_kind})")
+            print("  PASS [29/30] sender=none    recv=none    external_broker_140_events_vacuum_and_strict_verify")
+
+            # Verify fail-closed CLI validation rejects non-loopback broker hosts (even on live port!)
+            # and out-of-range --cut with exact diagnostics and zero side effects.
+            bad_host = subprocess.run(
+                [str(bins["none"]), "relay", "--store", str(bulk_s),
+                 "--broker", f"10.0.0.1:{broker_port}", "--profile", str(profile)],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            assert bad_host.returncode == 1, f"expected rc=1 for non-loopback host, got {bad_host.returncode}"
+            assert "broker host must be 127.0.0.1" in bad_host.stderr, f"unexpected stderr: {bad_host.stderr}"
+            bad_cut_store = tmp / "bad_cut_store"
+            bad_cut = subprocess.run(
+                [str(bins["none"]), "produce", "--seed", "41", "--count", "1",
+                 "--store", str(bad_cut_store), "--profile", str(profile), "--cut", "7"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            assert bad_cut.returncode == 1, f"expected rc=1 for --cut 7, got {bad_cut.returncode}"
+            assert "cut must be in range 0..6" in bad_cut.stderr, f"unexpected stderr: {bad_cut.stderr}"
+            assert not bad_cut_store.exists(), "invalid --cut must not create store directory"
+            print("  PASS [30/30] cli            fail-closed  reject_non_loopback_broker_and_invalid_cut")
+            print(f"[restart_driver] ALL 30 multi-process trials PASSED (broker={broker_kind})")
         finally:
             stop_broker(broker_kind, broker_handle)
 

@@ -37,6 +37,15 @@ fn parse_broker_port(spec string) !u64 {
 	if colon < 0 || colon + 1 >= spec.len {
 		return errors.new_literal(pipeline.err_invalid_args, .invalid_input, 'broker must have format 127.0.0.1:PORT')
 	}
+	expected_host := '127.0.0.1'
+	if colon != expected_host.len {
+		return errors.new_literal(pipeline.err_invalid_args, .invalid_input, 'broker host must be 127.0.0.1')
+	}
+	for i := 0; i < expected_host.len; i++ {
+		if spec[i] != expected_host[i] {
+			return errors.new_literal(pipeline.err_invalid_args, .invalid_input, 'broker host must be 127.0.0.1')
+		}
+	}
 	mut port_v := u64(0)
 	for i := colon + 1; i < spec.len; i++ {
 		b := spec[i]
@@ -98,7 +107,13 @@ fn run_cli(args []string) ! {
 				'--count' { count = parse_u64_arg(val)! }
 				'--expect' { expect_count = parse_u64_arg(val)! }
 				'--max-receipts' { max_receipts = parse_u64_arg(val)! }
-				'--cut' { cut = int(parse_u64_arg(val)!) }
+				'--cut' {
+					cut_u := parse_u64_arg(val)!
+					if cut_u > 6 {
+						return errors.new_literal(pipeline.err_invalid_args, .invalid_input, 'cut must be in range 0..6')
+					}
+					cut = int(cut_u)
+				}
 				else {
 					return errors.new_literal(pipeline.err_invalid_args, .invalid_input, 'unknown CLI flag')
 				}

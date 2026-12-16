@@ -255,14 +255,21 @@ fn decode_run_meta(raw []u8) !StoredRunMeta {
 	if raw.len != 68 || raw[0] != `R` || raw[1] != `U` || raw[2] != `N` || raw[3] != `1` {
 		return errors.new_literal(err_verify_failed, .corrupt, 'invalid run metadata record')
 	}
+	p50 := math.f64_from_bits(get_u64_be_p(raw, 36))
+	p95 := math.f64_from_bits(get_u64_be_p(raw, 44))
+	p99 := math.f64_from_bits(get_u64_be_p(raw, 52))
+	if !math.is_finite(p50) || !math.is_finite(p95) || !math.is_finite(p99) || p50 < 0.0
+		|| p95 < 0.0 || p99 < 0.0 {
+		return errors.new_literal(err_verify_failed, .corrupt, 'corrupt run metadata latency values')
+	}
 	return StoredRunMeta{
 		seed:                get_u64_be_p(raw, 4)
 		requested:           get_u64_be_p(raw, 12)
 		staged:              get_u64_be_p(raw, 20)
 		rejected_pre_commit: get_u64_be_p(raw, 28)
-		p50_us:              math.f64_from_bits(get_u64_be_p(raw, 36))
-		p95_us:              math.f64_from_bits(get_u64_be_p(raw, 44))
-		p99_us:              math.f64_from_bits(get_u64_be_p(raw, 52))
+		p50_us:              p50
+		p95_us:              p95
+		p99_us:              p99
 		peak_bytes:          get_u64_be_p(raw, 60)
 	}
 }
@@ -306,6 +313,9 @@ fn encode_win_meta(m StoredWinMeta) []u8 {
 fn decode_win_meta(raw []u8) !StoredWinMeta {
 	if raw.len != 93 || raw[0] != `W` || raw[1] != `I` || raw[2] != `N` || raw[3] != `2` {
 		return errors.new_literal(err_verify_failed, .corrupt, 'invalid window metadata record')
+	}
+	if raw[4] > 1 {
+		return errors.new_literal(err_verify_failed, .corrupt, 'invalid window metadata boolean flag')
 	}
 	return StoredWinMeta{
 		oracle_matched:  raw[4] == 1
@@ -704,23 +714,44 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 struct RxDomainWriterCtx {
 	reception_base_ns i64
 mut:
-	next_seq u64
+	staged_seq    u64
+	committed_seq u64
 }
 
 fn rx_domain_effect_cb(mut tx storage.Transaction, e outbox.EventView, user_data voidptr) ! {
+	// Validate OBSV frame BEFORE mutating any sequence counter or persisting a domain record!
+	validate_obs_payload_at(e.payload, 0)!
 	mut wctx := unsafe { &RxDomainWriterCtx(user_data) }
+	if wctx.reception_base_ns < 0 || wctx.reception_base_ns > max_i64 - i64(1_000_000) {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'receiver reception_base_ns out of safe bounds')
+	}
 	seq_k := make_meta_key(key_tag_rx_seq)
 	defer {
 		unsafe { seq_k.free() }
 	}
-	mut seq := wctx.next_seq
+	mut seq := u64(0)
 	mut s_res := tx.get(seq_k) or { return err }
-	if s_res.is_found() && s_res.value_view().len == 8 {
+	if s_res.is_found() {
+		if s_res.value_view().len != 8 {
+			s_res.destroy()
+			return errors.new_literal(err_storage_failed, .corrupt, 'corrupt receiver sequence counter record')
+		}
 		seq = get_u64_be_p(s_res.value_view(), 0)
 	}
 	s_res.destroy()
+	max_rx_seq := u64((max_i64 - wctx.reception_base_ns) / i64(1_000_000))
+	if seq >= max_rx_seq {
+		return errors.new_literal(err_overflow, .limit_exceeded, 'receiver domain sequence timestamp overflow')
+	}
 	seq++
-	wctx.next_seq = seq
+	// When called inside begin_effect's tx, inbox_cnt >= 1 MUST match incremented seq 1:1
+	// so neither missing nor stale/corrupt rx_seq can overwrite an existing domain record.
+	inbox_cnt := outbox.read_inbox_count(mut tx) or {
+		return map_p_err(err, err_storage_failed)
+	}
+	if inbox_cnt > 0 && seq != inbox_cnt {
+		return errors.new_literal(err_storage_failed, .corrupt, 'receiver sequence counter disagrees with inbox count')
+	}
 
 	mut seq_v := []u8{len: 8, cap: 8}
 	put_u64_be_p(mut seq_v, 0, seq)
@@ -749,6 +780,7 @@ fn rx_domain_effect_cb(mut tx storage.Transaction, e outbox.EventView, user_data
 		dk.free()
 		dv.free()
 	}
+	wctx.staged_seq = seq
 }
 
 // relay_run delivers all pending events from sender_dir over OASIS MQTT 5.0 loopback TCP.
@@ -821,9 +853,29 @@ pub fn relay_run(sender_dir string, receiver_dir string, prof &Profile, durabili
 
 	// Optional in-process receiver client + store when --receiver is provided directly.
 	mut recv_tr := relay.MqttTcpTransport{}
+	mut recv_tr_init := false
 	mut r_cli := mqtt.Client{}
+	mut r_cli_init := false
 	mut sub_r := mqtt.Subscription{}
+	mut sub_r_init := false
 	mut recv_store := storage.Store{}
+	mut recv_store_init := false
+	defer {
+		if recv_store_init {
+			recv_store.close() or { errors.destroy_error(err) }
+			recv_store.destroy()
+		}
+		if sub_r_init {
+			sub_r.destroy()
+		}
+		if r_cli_init {
+			r_cli.disconnect() or { errors.destroy_error(err) }
+			r_cli.destroy()
+		}
+		if recv_tr_init {
+			recv_tr.destroy()
+		}
+	}
 	mut rx_wctx := RxDomainWriterCtx{
 		reception_base_ns: lab_base_epoch_ns + i64(10_000_000_000)
 	}
@@ -835,8 +887,10 @@ pub fn relay_run(sender_dir string, receiver_dir string, prof &Profile, durabili
 			io_timeout_ms:        5000
 			max_buffered_inbound: 32
 		}) or { return map_p_err(err, err_relay_failed) }
+		recv_tr_init = true
 		r_cli = relay.new_loopback_mqtt_client('edge-cli-recv', active_port, m_lim, obs_clk,
 			recv_tr.provider_ref()!) or { return map_p_err(err, err_relay_failed) }
+		r_cli_init = true
 		mut id_r := relay.make_loopback_identity('edge-cli-recv', obs_clk) or {
 			return map_p_err(err, err_relay_failed)
 		}
@@ -848,19 +902,11 @@ pub fn relay_run(sender_dir string, receiver_dir string, prof &Profile, durabili
 		sub_r = r_cli.subscribe(mut mqtt_ctx, 'edge/events/+', .at_least_once_1) or {
 			return map_p_err(err, err_relay_failed)
 		}
+		sub_r_init = true
 		recv_store = storage.open_file(receiver_dir, prof.store_config(durability)) or {
 			return map_p_err(err, err_storage_failed)
 		}
-	}
-	defer {
-		if inproc_rx {
-			recv_store.close() or { errors.destroy_error(err) }
-			recv_store.destroy()
-			sub_r.destroy()
-			r_cli.disconnect() or { errors.destroy_error(err) }
-			r_cli.destroy()
-			recv_tr.destroy()
-		}
+		recv_store_init = true
 	}
 
 	mut sender_store := storage.open_file(sender_dir, prof.store_config(durability)) or {
@@ -984,6 +1030,7 @@ pub fn relay_run(sender_dir string, receiver_dir string, prof &Profile, durabili
 					return map_p_err(err, err_relay_failed)
 				}
 				if rx_rep.stage_result == .inserted {
+					rx_wctx.committed_seq = rx_wctx.staged_seq
 					sw_tracker.feed_payload(env_for_win.payload) or {
 						env_for_win.destroy()
 						del.destroy()
@@ -1059,7 +1106,7 @@ pub fn relay_run(sender_dir string, receiver_dir string, prof &Profile, durabili
 	_ = sender_store.checkpoint(&ctx) or { return map_p_err(err, err_storage_failed) }
 	if inproc_rx {
 		// Persist incremental streaming window digest only if all received events came from this fresh run.
-		if sw_tracker.processed > 0 && sw_tracker.processed == rx_wctx.next_seq {
+		if sw_tracker.processed > 0 && sw_tracker.processed == rx_wctx.committed_seq {
 			sd := sw_tracker.finalize_digest()!
 			sk := make_meta_key(key_tag_stream_win)
 			sv := encode_stream_digest(sd)
@@ -1422,6 +1469,10 @@ fn run_offline_oracle_over_store(mut store storage.Store, ctx &bctx.Context, ro_
 			break
 		}
 		rv := row.value_view()
+		if rv.len < 8 || rv.len - 8 < min_obs_payload_bytes {
+			row.destroy()
+			return errors.new_literal(err_window_failed, .corrupt, 'corrupt receiver domain observation record')
+		}
 		mut pay_slice := []u8{len: rv.len - 8, cap: rv.len - 8}
 		for i := 0; i < pay_slice.len; i++ {
 			pay_slice[i] = rv[8 + i]
@@ -1888,9 +1939,9 @@ pub fn verify_run(sender_dir string, receiver_dir string, prof &Profile, durabil
 			break
 		}
 		rv := row.value_view()
-		if rv.len < 8 || rv.len - 8 < min_obs_payload_bytes {
+		validate_obs_payload_at(rv, 8) or {
 			row.destroy()
-			return errors.new_literal(err_verify_failed, .corrupt, 'corrupt receiver domain record during verify')
+			return err
 		}
 		domain_count++
 		row.destroy()

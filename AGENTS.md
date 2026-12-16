@@ -16,6 +16,10 @@
 - Never import `vlib/net` in production modules (causes `-gc none` LSan leaks in V 0.5.3 `rand__init`/`net__resolve_ipaddrs`); use `relay/tcp_loopback.v`.
 - Never run `drift approve` without explicit owner consent.
 
+## Ecosystem & Governance References
+- For V compiler or `vlib` defects, workarounds, and upstream tracking, follow [upstream-v.md](https://github.com/radoxv/.github/blob/main/docs/upstream-v.md).
+- For formal evidence-dossier verification of scoped completion, audit, or release claims, use [Assertide](https://github.com/rad-ox/assertide) (`action_authority: "none"`; never modifies `.drift/` or approves contracts on behalf of the owner).
+
 ## Verification Commands
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check
