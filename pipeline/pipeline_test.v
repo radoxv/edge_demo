@@ -1,7 +1,10 @@
 module pipeline
 
+import base.context as bctx
 import base.errors
+import edge_demo.outbox
 import os
+import storage
 
 fn unlink_file_pl(dir string, name string) {
 	p := '${dir}${os.path_separator}${name}'
@@ -265,4 +268,370 @@ fn test_quota_saturation_rejects_pre_commit_with_zero_extra_mutations() ! {
 	assert man.rejected_pre_commit == 8
 	assert man.confirmed == 12 && man.applied == 12
 	assert man.pending == 0 && man.digest_matched && man.oracle_matched
+}
+
+fn test_profile_hardening_underflow_and_corrupt_toml_bounds() ! {
+	mut prof := load_profile('profiles/lab.toml')!
+	defer {
+		prof.destroy()
+	}
+
+	// 1. max_versions_per_key == 1 MUST NOT underflow u64(max_versions_per_key - 2) / 2!
+	mut p_under := prof
+	p_under.owned = false
+	p_under.max_versions_per_key = 1
+	p_under.vacuum_cadence = 32
+	if _ := p_under.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+
+	// 2. out_of_order_permille + late_permille > 1000 MUST fail closed.
+	mut p_perm := prof
+	p_perm.owned = false
+	p_perm.out_of_order_permille = 800
+	p_perm.late_permille = 800
+	if _ := p_perm.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+
+	// 3. max_wal_record_bytes smaller than exact worst-case stage WAL record (500 < 629B) MUST fail closed (Adv-B4).
+	mut p_wal := prof
+	p_wal.owned = false
+	p_wal.max_wal_record_bytes = 500
+	if _ := p_wal.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+
+	// 4. mqtt_max_remaining_bytes, mqtt_max_topic_bytes, and exact mqtt_max_packet_size boundary (Adv-B4):
+	// For 256B payload, worst-case remaining_bytes = 425 (2-byte VBI -> total packet = 1 + 2 + 425 = 428).
+	mut p_mqtt := prof
+	p_mqtt.owned = false
+	p_mqtt.mqtt_max_remaining_bytes = 350
+	if _ := p_mqtt.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	mut p_topic := prof
+	p_topic.owned = false
+	p_topic.mqtt_max_topic_bytes = 10
+	if _ := p_topic.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	mut p_pkt_short := prof
+	p_pkt_short.owned = false
+	p_pkt_short.mqtt_max_remaining_bytes = 425
+	p_pkt_short.mqtt_max_packet_size = 427
+	if _ := p_pkt_short.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	// Exact-fit 428 bytes MUST pass!
+	mut p_pkt_exact := prof
+	p_pkt_exact.owned = false
+	p_pkt_exact.mqtt_max_remaining_bytes = 425
+	p_pkt_exact.mqtt_max_packet_size = 428
+	p_pkt_exact.validate()!
+
+	// 5. Discriminating corrupt TOML syntax tests mutating a COMPLETE valid profile (Adv-N6).
+	base_raw := os.read_file('profiles/lab.toml')!
+	defer {
+		unsafe { base_raw.free() }
+	}
+	with_sec := '[section]\n${base_raw}'
+	with_neg := base_raw.replace('streams = 10', 'streams = -5')
+	with_flt := base_raw.replace('streams = 10', 'streams = 1.5')
+	with_trl := base_raw.replace('profile_name = "lab"', 'profile_name = "lab" trailing')
+	defer {
+		unsafe {
+			with_sec.free()
+			with_neg.free()
+			with_flt.free()
+			with_trl.free()
+		}
+	}
+	if mut bp1 := parse_profile_text(with_sec) {
+		bp1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	if mut bp2 := parse_profile_text(with_neg) {
+		bp2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	if mut bp3 := parse_profile_text(with_flt) {
+		bp3.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+	if mut bp4 := parse_profile_text(with_trl) {
+		bp4.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_profile
+		errors.destroy_error(err)
+	}
+}
+
+fn test_torn_obs_payload_and_corrupt_store_records_fail_closed() ! {
+	// 1. Torn/truncated OBSV frame (256-byte frame truncated to 64 bytes) MUST be rejected!
+	rec := ObsRecord{
+		stream_idx:     1
+		seq:            7
+		measurement_ns: lab_base_epoch_ns
+		value:          295.5
+		seed_tag:       41
+	}
+	full := encode_obs_payload(rec, 256)!
+	defer {
+		unsafe { full.free() }
+	}
+	mut torn := []u8{len: 64, cap: 64}
+	for i := 0; i < 64; i++ {
+		torn[i] = full[i]
+	}
+	defer {
+		unsafe { torn.free() }
+	}
+	if _ := decode_obs_payload(torn) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_verify_failed
+		errors.destroy_error(err)
+	}
+
+	// 2. Corrupt StoredWinMeta boolean flag (> 1) MUST be rejected.
+	mut bad_wm := encode_win_meta(StoredWinMeta{
+		windows_emitted: 1
+		oracle_matched:  true
+	})
+	defer {
+		unsafe { bad_wm.free() }
+	}
+	bad_wm[4] = 2
+	if _ := decode_win_meta(bad_wm) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_verify_failed
+		errors.destroy_error(err)
+	}
+
+	// 3. Corrupt StoredRunMeta negative or NaN latency MUST be rejected.
+	mut bad_rm := encode_run_meta(StoredRunMeta{
+		seed:   41
+		p50_us: -1.0
+	})
+	defer {
+		unsafe { bad_rm.free() }
+	}
+	if _ := decode_run_meta(bad_rm) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_verify_failed
+		errors.destroy_error(err)
+	}
+
+	// 4. Corrupt truncated receiver domain record (< 8B) MUST fail closed in both
+	// run_window_pass_over_store and run_offline_oracle_over_store (no negative slice panic!).
+	mut prof := load_profile('profiles/lab.toml')!
+	defer {
+		prof.destroy()
+	}
+	ctx := bctx.background()
+	rw_opts := storage.TxOptions{
+		access:     .read_write
+		isolation:  .snapshot_isolation
+		durability: .memory_only
+	}
+	ro_opts := storage.TxOptions{
+		access:     .read_only
+		isolation:  .snapshot_isolation
+		durability: .memory_only
+	}
+	mut mem_st := storage.open_memory(prof.store_config(.memory_only))!
+	defer {
+		mem_st.destroy()
+	}
+	dk := make_rx_domain_key(1)
+	defer {
+		unsafe { dk.free() }
+	}
+	mut short_val := []u8{len: 4, cap: 4}
+	defer {
+		unsafe { short_val.free() }
+	}
+	{
+		mut tx_w := mem_st.begin(&ctx, rw_opts)!
+		defer {
+			tx_w.destroy()
+		}
+		tx_w.put(dk, short_val)!
+		_ = tx_w.commit()!
+	}
+
+	if b1, _, _ := run_window_pass_over_store(mut mem_st, &ctx, ro_opts, &prof) {
+		if b1.cap > 0 {
+			unsafe { b1.free() }
+		}
+		assert false
+	} else {
+		assert errors.code_of(err) == err_window_failed
+		errors.destroy_error(err)
+	}
+	if b2, _ := run_offline_oracle_over_store(mut mem_st, &ctx, ro_opts, &prof) {
+		if b2.cap > 0 {
+			unsafe { b2.free() }
+		}
+		assert false
+	} else {
+		assert errors.code_of(err) == err_window_failed
+		errors.destroy_error(err)
+	}
+
+	// 5. Corrupt rx_seq record, invalid OBSV payload, and timestamp overflow boundary MUST fail closed
+	// inside rx_domain_effect_cb without mutating domain keys or committed_seq (Adv-B2, Adv-B3)!
+	seq_k := make_meta_key(key_tag_rx_seq)
+	defer {
+		unsafe { seq_k.free() }
+	}
+	mut wctx := RxDomainWriterCtx{
+		reception_base_ns: lab_base_epoch_ns
+	}
+	ev := outbox.EventView{
+		source:  's'
+		id:      'id-1'
+		stream:  's0'
+		seq:     1
+		payload: full
+	}
+	// 5a. Corrupt OBSV payload rejected BEFORE mutating sequence counter or domain keys (Adv-B3).
+	{
+		mut tx_bad_obs := mem_st.begin(&ctx, rw_opts)!
+		defer {
+			tx_bad_obs.destroy()
+		}
+		bad_ev := outbox.EventView{
+			source:  's'
+			id:      'id-bad-obs'
+			stream:  's0'
+			seq:     1
+			payload: torn
+		}
+		if _ := rx_domain_effect_cb(mut tx_bad_obs, bad_ev, voidptr(&wctx)) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_verify_failed
+			errors.destroy_error(err)
+		}
+		assert wctx.committed_seq == 0
+		tx_bad_obs.rollback()!
+	}
+	// 5b. Corrupt rx_seq length (4 != 8) fails closed.
+	{
+		mut tx_s := mem_st.begin(&ctx, rw_opts)!
+		defer {
+			tx_s.destroy()
+		}
+		tx_s.put(seq_k, short_val)!
+		if _ := rx_domain_effect_cb(mut tx_s, ev, voidptr(&wctx)) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_storage_failed
+			errors.destroy_error(err)
+		}
+		tx_s.rollback()!
+	}
+	// 5c. Timestamp overflow boundary (seq == max_rx_seq) fails closed (Adv-B2).
+	{
+		mut tx_ov := mem_st.begin(&ctx, rw_opts)!
+		defer {
+			tx_ov.destroy()
+		}
+		max_rx_seq := u64((max_i64 - wctx.reception_base_ns) / i64(1_000_000))
+		mut ov_v := []u8{len: 8, cap: 8}
+		defer {
+			unsafe { ov_v.free() }
+		}
+		put_u64_be_p(mut ov_v, 0, max_rx_seq)
+		tx_ov.put(seq_k, ov_v)!
+		if _ := rx_domain_effect_cb(mut tx_ov, ev, voidptr(&wctx)) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_overflow
+			errors.destroy_error(err)
+		}
+		tx_ov.rollback()!
+	}
+
+	// 6. Torn OBSV frame written into receiver domain storage MUST fail closed during verify_run!
+	tmp := os.temp_dir()
+	s_dir := '${tmp}${os.path_separator}edge_pl_torn_s'
+	r_dir := '${tmp}${os.path_separator}edge_pl_torn_r'
+	defer {
+		cleanup_dir_pl(s_dir)
+		cleanup_dir_pl(r_dir)
+		unsafe {
+			s_dir.free()
+			r_dir.free()
+		}
+	}
+	cleanup_dir_pl(s_dir)
+	cleanup_dir_pl(r_dir)
+	_ = produce_run(s_dir, &prof, 41, 2, .fsync_data, 0)!
+	_ = relay_run(s_dir, r_dir, &prof, .fsync_data, 0, 0, 0)!
+	// Corrupt domain record #1 in receiver store by truncating its embedded OBSV payload to 64 bytes.
+	{
+		mut rst := storage.open_file(r_dir, prof.store_config(.fsync_data))!
+		defer {
+			rst.close() or { errors.destroy_error(err) }
+			rst.destroy()
+		}
+		mut c_tx := rst.begin(&ctx, storage.TxOptions{
+			access:     .read_write
+			isolation:  .snapshot_isolation
+			durability: .fsync_data
+		})!
+		defer {
+			c_tx.destroy()
+		}
+		mut torn_dom := []u8{len: 8 + 64, cap: 8 + 64}
+		defer {
+			unsafe { torn_dom.free() }
+		}
+		put_u64_be_p(mut torn_dom, 0, u64(lab_base_epoch_ns))
+		for i := 0; i < 64; i++ {
+			torn_dom[8 + i] = torn[i]
+		}
+		c_tx.put(dk, torn_dom)!
+		_ = c_tx.commit()!
+	}
+	if mut bad_man := verify_run(s_dir, r_dir, &prof, .fsync_data) {
+		bad_man.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_verify_failed
+		errors.destroy_error(err)
+	}
 }

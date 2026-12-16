@@ -795,3 +795,227 @@ fn test_concurrent_sequence_gap_stage_vs_claim_adv_c1() ! {
 	_ = commit_tx(mut tx_ep)!
 	tx_ep.destroy()
 }
+
+struct BarrierProducerArgs {
+mut:
+	store         storage.Store
+	idx           int
+	max_pend      u64
+	ready         &u64
+	go_flag       &u64
+	admitted      &u64
+	admitted_mask &u64
+	conflicts     &u64
+	unexpected    &u64
+}
+
+fn barrier_producer_worker(args_in &BarrierProducerArgs) {
+	mut args := unsafe { args_in }
+	ctx := bctx.background()
+	lim := Limits{
+		max_key_bytes:     128
+		max_payload_bytes: 64
+		max_pending:       args.max_pend
+		max_pending_bytes: 1024
+		max_receipts:      8
+	}
+	p := make_bytes('barrier-payload')
+	defer {
+		unsafe { p.free() }
+	}
+	id_s := match args.idx {
+		0 { 'b-0' }
+		1 { 'b-1' }
+		2 { 'b-2' }
+		else { 'b-3' }
+	}
+	dom_s := match args.idx {
+		0 { 'dom/b0' }
+		1 { 'dom/b1' }
+		2 { 'dom/b2' }
+		else { 'dom/b3' }
+	}
+	dom_k := make_bytes(dom_s)
+	defer {
+		unsafe { dom_k.free() }
+	}
+	ev := EventView{
+		source:  'barrier-prod'
+		id:      id_s
+		stream:  's-bar'
+		seq:     u64(args.idx + 1)
+		payload: p
+	}
+	// Acquire snapshot BEFORE barrier release to maximize simultaneous commit() contention (Adv-N2).
+	mut tx := args.store.begin(&ctx, rw_mem_opts()) or {
+		errors.destroy_error(err)
+		stdatomic.add_u64(args.unexpected, 1)
+		stdatomic.add_u64(args.ready, 1)
+		return
+	}
+	defer {
+		tx.destroy()
+	}
+	stdatomic.add_u64(args.ready, 1)
+	for stdatomic.load_u64(args.go_flag) == 0 {
+	}
+	_ = stage(mut tx, ev, lim) or {
+		c := errors.code_of(err)
+		errors.destroy_error(err)
+		if c == err_quota_exceeded || c == err_storage_conflict {
+			stdatomic.add_u64(args.conflicts, 1)
+		} else {
+			stdatomic.add_u64(args.unexpected, 1)
+		}
+		return
+	}
+	tx.put(dom_k, p) or {
+		errors.destroy_error(err)
+		stdatomic.add_u64(args.unexpected, 1)
+		return
+	}
+	_ = tx.commit() or {
+		c := errors.code_of(err)
+		errors.destroy_error(err)
+		if c == storage.err_conflict {
+			stdatomic.add_u64(args.conflicts, 1)
+		} else {
+			stdatomic.add_u64(args.unexpected, 1)
+		}
+		return
+	}
+	stdatomic.add_u64(args.admitted_mask, 1 << args.idx)
+	stdatomic.add_u64(args.admitted, 1)
+}
+
+fn run_four_producer_barrier_round() ! {
+	mut st := storage.open_memory(make_store_cfg(8192))!
+	defer {
+		st.destroy()
+	}
+	mut ready := u64(0)
+	mut go_flag := u64(0)
+	mut admitted := u64(0)
+	mut admitted_mask := u64(0)
+	mut conflicts := u64(0)
+	mut unexpected := u64(0)
+	mut s0 := st.clone_handle()!
+	defer {
+		s0.destroy()
+	}
+	mut s1 := st.clone_handle()!
+	defer {
+		s1.destroy()
+	}
+	mut s2 := st.clone_handle()!
+	defer {
+		s2.destroy()
+	}
+	mut s3 := st.clone_handle()!
+	defer {
+		s3.destroy()
+	}
+	mut a0 := &BarrierProducerArgs{
+		store:         s0
+		idx:           0
+		max_pend:      2
+		ready:         &ready
+		go_flag:       &go_flag
+		admitted:      &admitted
+		admitted_mask: &admitted_mask
+		conflicts:     &conflicts
+		unexpected:    &unexpected
+	}
+	mut a1 := &BarrierProducerArgs{
+		store:         s1
+		idx:           1
+		max_pend:      2
+		ready:         &ready
+		go_flag:       &go_flag
+		admitted:      &admitted
+		admitted_mask: &admitted_mask
+		conflicts:     &conflicts
+		unexpected:    &unexpected
+	}
+	mut a2 := &BarrierProducerArgs{
+		store:         s2
+		idx:           2
+		max_pend:      2
+		ready:         &ready
+		go_flag:       &go_flag
+		admitted:      &admitted
+		admitted_mask: &admitted_mask
+		conflicts:     &conflicts
+		unexpected:    &unexpected
+	}
+	mut a3 := &BarrierProducerArgs{
+		store:         s3
+		idx:           3
+		max_pend:      2
+		ready:         &ready
+		go_flag:       &go_flag
+		admitted:      &admitted
+		admitted_mask: &admitted_mask
+		conflicts:     &conflicts
+		unexpected:    &unexpected
+	}
+	defer {
+		unsafe {
+			free(a0)
+			free(a1)
+			free(a2)
+			free(a3)
+		}
+	}
+	t0 := spawn barrier_producer_worker(a0)
+	t1 := spawn barrier_producer_worker(a1)
+	t2 := spawn barrier_producer_worker(a2)
+	t3 := spawn barrier_producer_worker(a3)
+	for stdatomic.load_u64(&ready) < 4 {
+	}
+	stdatomic.store_u64(&go_flag, 1)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+	t3.wait()
+
+	// Only expected quota/conflict errors may occur (0 unexpected errors);
+	// persisted domain keys must match admitted_mask bit-for-bit!
+	assert unexpected == 0
+	assert admitted >= 1 && admitted <= 2
+	assert admitted + conflicts == 4
+	ctx := bctx.background()
+	mut rtx := st.begin(&ctx, rw_mem_opts())!
+	defer {
+		rtx.rollback() or { errors.destroy_error(err) }
+		rtx.destroy()
+	}
+	q := read_quota(mut rtx)!
+	assert q.pending_count == admitted
+	mut dom_mask := u64(0)
+	for idx := 0; idx < 4; idx++ {
+		ds := match idx {
+			0 { 'dom/b0' }
+			1 { 'dom/b1' }
+			2 { 'dom/b2' }
+			else { 'dom/b3' }
+		}
+		dk := make_bytes(ds)
+		mut g := rtx.get(dk) or {
+			unsafe { dk.free() }
+			return err
+		}
+		if g.is_found() {
+			dom_mask |= u64(1) << u64(idx)
+		}
+		g.destroy()
+		unsafe { dk.free() }
+	}
+	assert dom_mask == admitted_mask
+}
+
+fn test_concurrent_four_producers_barrier_quota_exclusion_tsan() ! {
+	for round := 0; round < 8; round++ {
+		run_four_producer_barrier_round()!
+	}
+}

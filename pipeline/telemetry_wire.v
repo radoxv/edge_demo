@@ -95,16 +95,28 @@ pub fn encode_obs_payload(rec ObsRecord, payload_bytes int) ![]u8 {
 	return buf
 }
 
-// decode_obs_payload validates and decodes a canonical OBSV payload frame.
-pub fn decode_obs_payload(raw []u8) !ObsRecord {
-	if raw.len < min_obs_payload_bytes || raw[0] != `O` || raw[1] != `B` || raw[2] != `S`
-		|| raw[3] != `V` {
+// validate_obs_payload_at checks an OBSV frame at offset off inside raw without heap allocation.
+fn validate_obs_payload_at(raw []u8, off int) ! {
+	if off < 0 || raw.len < off || raw.len - off < min_obs_payload_bytes {
 		return errors.new_literal(err_verify_failed, .corrupt, 'invalid observation payload header')
 	}
-	val := math.f64_from_bits(get_u64_be_p(raw, 24))
+	if raw[off] != `O` || raw[off + 1] != `B` || raw[off + 2] != `S` || raw[off + 3] != `V` {
+		return errors.new_literal(err_verify_failed, .corrupt, 'invalid observation payload header')
+	}
+	declared_len := get_u64_be_p(raw, off + 40)
+	if declared_len != u64(raw.len - off) {
+		return errors.new_literal(err_verify_failed, .corrupt, 'observation payload length mismatch')
+	}
+	val := math.f64_from_bits(get_u64_be_p(raw, off + 24))
 	if !math.is_finite(val) {
 		return errors.new_literal(err_verify_failed, .corrupt, 'non-finite observation value')
 	}
+}
+
+// decode_obs_payload validates and decodes a canonical OBSV payload frame.
+pub fn decode_obs_payload(raw []u8) !ObsRecord {
+	validate_obs_payload_at(raw, 0)!
+	val := math.f64_from_bits(get_u64_be_p(raw, 24))
 	return ObsRecord{
 		stream_idx:     get_u32_be_p(raw, 4)
 		seq:            get_u64_be_p(raw, 8)
