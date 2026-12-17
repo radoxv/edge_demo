@@ -5,7 +5,15 @@ All notable changes to `radoxv/edge_demo` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## 0.1.2
+
+### Fixed
+
+- `edge_demo.relay` (`relay/tcp_win_poll.h`, `relay/tcp_loopback.v`, `relay/mqtt_tcp.v`, `relay/broker.v`):
+  switch loopback sockets to nonblocking I/O with strict monotonic deadlines, `EINTR`/`POLLNVAL`/`POLLERR` handling, checked pointer-width Winsock handles, balanced `WSAStartup`/`atexit(WSACleanup)`, single-deadline packet reads, `max_topic_bytes`, non-zero QoS 1 `packet_id`, strict MQTT 5.0 framing and UTF-8 filter checks, QoS 2 rejection, and clean socket teardown on error or cancellation.
+- `edge_demo.pipeline` & `cmd/edge/main.v`: prevent `max_versions_per_key` unsigned underflow, enforce composed WAL/MQTT profile ceilings, validate OBSV declared length pre-commit in `rx_domain_effect_cb` and `verify_run`, guard sequence overflow and inbox parity, fix offline oracle length guard and partial-init teardown, and reject non-loopback `--broker` hosts and out-of-range `--cut` values.
+- `tests/restart_driver.py` & test suites: replace blind sleeps with deterministic per-connection subscriber readiness synchronization and add regression and TSan stress tests.
+- `AGENTS.md`: add canonical `upstream-v.md` and `Assertide` governance references.
 
 ## 0.1.1
 
