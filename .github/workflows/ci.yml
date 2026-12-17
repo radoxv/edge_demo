@@ -17,7 +17,7 @@ jobs:
   ci:
     uses: radoxv/.github/.github/workflows/v-library-ci.yml@4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2 # v1.0.6
     with:
-      v_deps: 'radoxv/base@v0.2.4:base,radoxv/memory@v0.2.0:memory,radoxv/kernels@v0.3.1:kernels,radoxv/codec@v0.2.0:codec,radoxv/collections@v0.2.0:collections,radoxv/tasks@v0.2.0:tasks,radoxv/storage@v0.1.5:storage,radoxv/embedded@v0.2.0:embedded,radoxv/flow@v0.2.0:flow,radoxv/check@v0.2.0:check,radoxv/bench@v0.3.0:bench,radoxv/state@v0.1.1:state,radoxv/inspect@v0.2.0:inspect,radoxv/observe@v0.2.0:observe,radoxv/security@v0.2.0:security,radoxv/simulation@v0.1.0:simulation,radoxv/tensor@v0.1.1:tensor,radoxv/linalg@v0.1.1:linalg,radoxv/observations@v0.2.0:observations,radoxv/wire@v0.2.0:wire,radoxv/syncdata@v0.2.0:syncdata,radoxv/energy@v0.2.1:energy,radoxv/otlphttp@v0.1.0:otlphttp'
+      v_deps: 'radoxv/base@v0.3.1:base,radoxv/memory@v0.3.2:memory,radoxv/kernels@v0.4.2:kernels,radoxv/codec@v0.3.1:codec,radoxv/collections@v0.3.1:collections,radoxv/tasks@v0.3.1:tasks,radoxv/storage@v0.2.1:storage,radoxv/embedded@v0.3.1:embedded,radoxv/flow@v0.3.1:flow,radoxv/check@v0.3.1:check,radoxv/bench@v0.4.1:bench,radoxv/state@v0.2.1:state,radoxv/inspect@v0.3.1:inspect,radoxv/observe@v0.3.1:observe,radoxv/security@v0.2.2:security,radoxv/simulation@v0.2.1:simulation,radoxv/tensor@v0.2.1:tensor,radoxv/linalg@v0.2.2:linalg,radoxv/observations@v0.3.1:observations,radoxv/wire@v0.3.1:wire,radoxv/syncdata@v0.3.1:syncdata,radoxv/energy@v0.3.1:energy,radoxv/otlphttp@v0.1.1:otlphttp'
       run_ext_probe: true
       run_lsan: true
       run_tsan: true
