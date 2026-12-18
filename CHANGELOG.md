@@ -66,3 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   external-broker vacuum trial (29/29 PASS), and 4 DRIFT contracts
   (`outbox-core`, `edge-relay`, `edge-peers`, `edge-e2e`; 24 cases, 114 killed
   mutants).
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect), v0.3.2 (observations).
