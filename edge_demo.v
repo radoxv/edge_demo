@@ -12,8 +12,17 @@ pub const version = '0.1.2'
 // pinned_v_version matches .v-version.
 pub const pinned_v_version = '0.5.3'
 
-// pinned_bom_commit matches the pinned CI/release workflow commit SHA.
-pub const pinned_bom_commit = '4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2'
+// pinned_workflow_commit matches the pinned shared CI/release workflow commit SHA.
+pub const pinned_workflow_commit = '4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2'
+
+// pinned_bom_commit is a deprecated compatibility alias of pinned_workflow_commit.
+// A library source file cannot pin a future distribution BOM commit; pass the consumer
+// BOM commit explicitly to `edge verify --bom-commit <sha>` at runtime.
+pub const pinned_bom_commit = pinned_workflow_commit
+
+// build_deps_digest is an optional compile-time SHA-256 digest of resolved dependencies,
+// injected via `-d edge_deps_digest=<64-hex>` (defaults to 'unknown' on isolated builds).
+pub const build_deps_digest = $d('edge_deps_digest', 'unknown')
 
 // manifest_schema identifies the canonical verify JSON output schema.
 pub const manifest_schema = 'radoxv.run.v1'
@@ -22,11 +31,13 @@ pub const manifest_schema = 'radoxv.run.v1'
 pub const err_invalid_config = 260001
 pub const err_uninitialized = 260002
 
-// BuildInfo reports pinned version and BOM metadata for reproducible edge runs.
+// BuildInfo reports pinned version, workflow, and build-time provenance metadata.
 pub struct BuildInfo {
 pub:
 	version         string
 	v_version       string
+	workflow_commit string
+	deps_digest     string
 	bom_commit      string
 	manifest_schema string
 }
@@ -36,7 +47,9 @@ pub fn build_info() BuildInfo {
 	return BuildInfo{
 		version:         version
 		v_version:       pinned_v_version
-		bom_commit:      pinned_bom_commit
+		workflow_commit: pinned_workflow_commit
+		deps_digest:     build_deps_digest
+		bom_commit:      'unknown'
 		manifest_schema: manifest_schema
 	}
 }

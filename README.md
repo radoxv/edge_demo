@@ -12,40 +12,55 @@ with canonical `radoxv.run.v1` verification manifests.
 
 - **Transactional outbox & deadlock-free inbox:** unambiguous length-prefixed big-endian composite keys, canonical SHA-256 conflict detection, atomic MVCC quota contention, receipt-before-quota redelivery (`begin_effect`), and post-fence WAL durability barriers.
 - **OASIS MQTT 5.0 relay & 6-cut recovery:** concrete loopback TCP `MqttProviderRef` implementing `CheckedPublishFn`, exact `PublishSize` framing, epoch-guarded recovery, and verified 6-cut crash resilience across default GC and `-gc none`.
-- **Full-state CRDT peer sync & reproducible pipeline:** pinned-snapshot paginated transfer with durable out-of-order staging and single atomic causal merge, event-time `flow.window` aggregation verified against an independent offline oracle, non-blocking redacted OTLP/HTTP telemetry, honest energy reporting, and replay-identical `radoxv.run.v1` manifests.
+- **Full-state CRDT peer sync & reproducible pipeline:** pinned-snapshot paginated transfer with durable out-of-order staging and single atomic causal merge, event-time `flow.window` aggregation verified against an independent offline oracle, non-blocking redacted OTLP/HTTP telemetry, honest energy reporting, persisted producer/profile provenance, and replay-identical logical and window digests in `radoxv.run.v1` manifests.
 
 ## Installation
 
-Add `edge_demo` and its pinned dependencies to your `v.mod` (exact tested refs live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Compiler, static-analyzer, and DRIFT baselines are pinned in [`.v-version`](.v-version)
+(**V 0.5.3**), [`tools/v-commit`](tools/v-commit), [`vlint.toml`](vlint.toml),
+[`tools/drift/cli-version`](tools/drift/cli-version), and
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-```v
-Module {
-	name: 'my_edge_node'
-	version: '0.1.0'
-	dependencies: [
-		'https://github.com/radoxv/edge_demo',
-		'https://github.com/radoxv/storage',
-		'https://github.com/radoxv/wire',
-		'https://github.com/radoxv/syncdata',
-		'https://github.com/radoxv/otlphttp',
-		'https://github.com/radoxv/flow',
-		'https://github.com/radoxv/base',
-	]
-}
-```
+### Recommended: verified ecosystem BOM bootstrap
 
-Or run the CLI directly from a local checkout with dependencies in `VMODULES`:
+`radoxv/edge_demo` has a 24-module transitive dependency closure. Install the
+exact verified release tarballs from the organization Bill of Materials
+([`ecosystem/versions.json`](https://github.com/radoxv/.github/blob/41fda62f453ea936ca1753de58ae71637ce2e967/ecosystem/versions.json))
+using [`tools/bootstrap_vmodules.py`](https://github.com/radoxv/.github/blob/41fda62f453ea936ca1753de58ae71637ce2e967/tools/bootstrap_vmodules.py)
+(see the [organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test)):
 
 ```sh
-v -o .build/edge cmd/edge
+git clone https://github.com/radoxv/.github.git radoxv-distribution
+cd radoxv-distribution
+git checkout 41fda62f453ea936ca1753de58ae71637ce2e967
+python3 tools/bootstrap_vmodules.py --bom ecosystem/versions.json \
+  --dest "$PWD/.vmodules-edge_demo" --modules edge_demo --source tarball --verify-v
+export VMODULES="$PWD/.vmodules-edge_demo"
+```
+
+Run the CLI from a checkout of `radoxv/edge_demo` (injecting resolved dependency
+provenance with `-d edge_deps_digest=...` and optionally supplying `--bom-commit`
+at verification time):
+
+```sh
+DEPS_DIGEST="$(python3 tools/compute_deps_digest.py --vmodules "$VMODULES")"
+v -d "edge_deps_digest=${DEPS_DIGEST}" -o .build/edge cmd/edge
 .build/edge produce --seed 41 --count 10000 --store ./sender --profile profiles/lab.toml
 .build/edge relay --store ./sender --receiver ./receiver --profile profiles/lab.toml
 .build/edge consume --store ./receiver --profile profiles/lab.toml
-.build/edge verify --sender ./sender --receiver ./receiver --profile profiles/lab.toml --json
+.build/edge verify --sender ./sender --receiver ./receiver --profile profiles/lab.toml \
+  --bom-commit 41fda62f453ea936ca1753de58ae71637ce2e967 --json
 ```
 
-For verified multi-module installation from pinned release tarballs, see the
-[organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test).
+### Manual fallback (`v.mod`)
+
+<details>
+<summary>Direct dependency list for manual <code>v.mod</code> configuration</summary>
+
+Exact tested refs for all 23 transitive dependencies live in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`v.mod`](v.mod).
+
+</details>
 
 ## Quick Start
 

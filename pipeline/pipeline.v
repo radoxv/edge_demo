@@ -39,6 +39,7 @@ const key_tag_rx_domain = u8(0x31)
 const key_tag_win_meta = u8(0x32)
 const key_tag_rx_seq = u8(0x33)
 const key_tag_stream_win = u8(0x34)
+const key_tag_run_prov = u8(0x35)
 
 // Controlled out-of-order watermark lag (1500 ms matches generate_observation jitter ceiling).
 const watermark_ooo_lag_ns = i64(1_500_000_000)
@@ -66,6 +67,14 @@ pub:
 	confirmed u64
 }
 
+// ReconstructStatus distinguishes verified streaming-vs-reopen parity from
+// unchecked offline runs (e.g. external-broker consume) and true mismatches.
+pub enum ReconstructStatus {
+	not_checked
+	matched
+	mismatch
+}
+
 // ConsumeReport summarizes window aggregation, offline oracle parity, reconstruction, and telemetry.
 pub struct ConsumeReport {
 pub:
@@ -74,6 +83,7 @@ pub:
 	late_events           u64
 	oracle_matched        bool
 	reconstructed_matched bool
+	reconstruct_status    ReconstructStatus
 	telemetry             TelemetryReport
 mut:
 	wd0 u64
@@ -88,38 +98,57 @@ pub fn (r ConsumeReport) window_digest_hex() string {
 	return words_to_hex64(r.wd0, r.wd1, r.wd2, r.wd3)
 }
 
-// RunManifest captures every field required by the radoxv.run.v1 verify JSON schema.
+// RunManifest captures every field required by the radoxv.run.v1 verify JSON schema,
+// separating verifier build identity, persisted producer provenance, profile digest,
+// and optional consumer-supplied BOM revision.
 pub struct RunManifest {
 pub:
-	schema              string
-	version             string
-	v_version           string
-	bom_commit          string
-	profile_name        string
-	streams             int
-	payload_bytes       int
-	late_policy         string
-	seed                u64
-	rejected_pre_commit u64
-	pending             u64
-	confirmed           u64
-	applied             u64
-	reconciling         u64
-	late_events         u64
-	windows_emitted     u64
-	oracle_matched      bool
-	digest_matched      bool
-	p50_us              f64
-	p95_us              f64
-	p99_us              f64
-	peak_bytes          u64
-	has_energy_source   bool
-	energy_source       string
+	schema                   string
+	version                  string
+	v_version                string
+	workflow_commit          string
+	deps_digest              string
+	bom_commit               string
+	profile_name             string
+	streams                  int
+	payload_bytes            int
+	late_policy              string
+	run_meta_present         bool
+	producer_recorded        bool
+	producer_version         string
+	producer_workflow_commit string
+	producer_deps_digest     string
+	profile_matched          bool
+	build_matched            bool
+	seed                     u64
+	rejected_pre_commit      u64
+	pending                  u64
+	confirmed                u64
+	applied                  u64
+	reconciling              u64
+	late_events              u64
+	windows_emitted          u64
+	oracle_matched           bool
+	digest_matched           bool
+	p50_us                   f64
+	p95_us                   f64
+	p99_us                   f64
+	peak_bytes               u64
+	has_energy_source        bool
+	energy_source            string
 mut:
 	ld0   u64
 	ld1   u64
 	ld2   u64
 	ld3   u64
+	pp0   u64
+	pp1   u64
+	pp2   u64
+	pp3   u64
+	vp0   u64
+	vp1   u64
+	vp2   u64
+	vp3   u64
 	owned bool
 }
 
@@ -129,17 +158,41 @@ pub fn (m RunManifest) logical_digest_hex() string {
 	return words_to_hex64(m.ld0, m.ld1, m.ld2, m.ld3)
 }
 
+// producer_profile_digest_hex returns the 64-char hex SHA-256 of the producer's profile
+// (or 64 zeros when producer_recorded == false). Caller owns the returned string.
+pub fn (m RunManifest) producer_profile_digest_hex() string {
+	return words_to_hex64(m.pp0, m.pp1, m.pp2, m.pp3)
+}
+
+// verifier_profile_digest_hex returns the 64-char hex SHA-256 of the verifier's profile.
+// Caller owns the returned string.
+pub fn (m RunManifest) verifier_profile_digest_hex() string {
+	return words_to_hex64(m.vp0, m.vp1, m.vp2, m.vp3)
+}
+
 // destroy frees owned RunManifest strings idempotently under -gc none.
 pub fn (mut m RunManifest) destroy() {
 	if !m.owned {
 		return
 	}
 	m.owned = false
+	if m.bom_commit.len > 0 {
+		unsafe { m.bom_commit.free() }
+	}
 	if m.profile_name.len > 0 {
 		unsafe { m.profile_name.free() }
 	}
 	if m.late_policy.len > 0 {
 		unsafe { m.late_policy.free() }
+	}
+	if m.producer_version.len > 0 {
+		unsafe { m.producer_version.free() }
+	}
+	if m.producer_workflow_commit.len > 0 {
+		unsafe { m.producer_workflow_commit.free() }
+	}
+	if m.producer_deps_digest.len > 0 {
+		unsafe { m.producer_deps_digest.free() }
 	}
 	if m.energy_source.len > 0 {
 		unsafe { m.energy_source.free() }
@@ -271,6 +324,182 @@ fn decode_run_meta(raw []u8) !StoredRunMeta {
 		p95_us:              p95
 		p99_us:              p99
 		peak_bytes:          get_u64_be_p(raw, 60)
+	}
+}
+
+struct StoredRunProv {
+	seed            u64
+	requested       u64
+	staged          u64
+	p0              u64
+	p1              u64
+	p2              u64
+	p3              u64
+	version         string
+	workflow_commit string
+	deps_digest     string
+mut:
+	owned bool
+}
+
+fn (mut sp StoredRunProv) destroy() {
+	if !sp.owned {
+		return
+	}
+	sp.owned = false
+	if sp.version.len > 0 {
+		unsafe { sp.version.free() }
+	}
+	if sp.workflow_commit.len > 0 {
+		unsafe { sp.workflow_commit.free() }
+	}
+	if sp.deps_digest.len > 0 {
+		unsafe { sp.deps_digest.free() }
+	}
+	sp = StoredRunProv{}
+}
+
+fn put_u16_be_p(mut b []u8, off int, v u16) {
+	b[off] = u8(v >> 8)
+	b[off + 1] = u8(v & 0xff)
+}
+
+fn get_u16_be_p(b []u8, off int) u16 {
+	return (u16(b[off]) << 8) | u16(b[off + 1])
+}
+
+fn owned_str_from_bytes_range(raw []u8, start int, n int) string {
+	if n <= 0 {
+		return ''
+	}
+	mut buf := []u8{len: n, cap: n}
+	for i := 0; i < n; i++ {
+		buf[i] = raw[start + i]
+	}
+	s := buf.bytestr()
+	unsafe { buf.free() }
+	return s
+}
+
+fn profile_sha256_words(p &Profile) (u64, u64, u64, u64) {
+	total := 4 + 4 + p.profile_name.len + 4 + p.late_policy.len + 31 * 8
+	mut buf := []u8{len: total, cap: total}
+	buf[0] = `P`
+	buf[1] = `R`
+	buf[2] = `F`
+	buf[3] = `1`
+	mut off := 4
+	put_u32_be_p(mut buf, off, u32(p.profile_name.len))
+	off += 4
+	for i := 0; i < p.profile_name.len; i++ {
+		buf[off + i] = p.profile_name[i]
+	}
+	off += p.profile_name.len
+	put_u32_be_p(mut buf, off, u32(p.late_policy.len))
+	off += 4
+	for i := 0; i < p.late_policy.len; i++ {
+		buf[off + i] = p.late_policy[i]
+	}
+	off += p.late_policy.len
+	vals := [
+		u64(p.streams),
+		p.default_count,
+		u64(p.payload_bytes),
+		u64(p.out_of_order_permille),
+		u64(p.late_permille),
+		u64(p.window_size_ms),
+		u64(p.allowed_lateness_ms),
+		u64(p.max_key_bytes),
+		u64(p.max_payload_bytes),
+		p.max_pending,
+		p.max_pending_bytes,
+		p.max_receipts,
+		u64(p.page_size),
+		p.max_pages,
+		p.max_wal_record_bytes,
+		p.max_wal_bytes,
+		u64(p.max_keys),
+		u64(p.max_versions_per_key),
+		u64(p.max_scan_rows),
+		p.vacuum_cadence,
+		p.checkpoint_cadence,
+		u64(p.mqtt_max_remaining_bytes),
+		u64(p.mqtt_max_topic_bytes),
+		u64(p.mqtt_max_inflight),
+		u64(p.mqtt_max_subscriptions),
+		u64(p.mqtt_max_packet_size),
+		u64(p.recover_chunk_size),
+		p.otlp_max_queue_bytes,
+		p.otlp_max_batch_bytes,
+		p.otlp_max_reply_bytes,
+		u64(p.otlp_max_attempts),
+	]!
+	for i := 0; i < vals.len; i++ {
+		put_u64_be_p(mut buf, off, vals[i])
+		off += 8
+	}
+	d := kbytes.sha256(buf)
+	unsafe { buf.free() }
+	return pack_sha_words(d)
+}
+
+fn encode_run_prov(sp StoredRunProv) []u8 {
+	vl := if sp.version.len > 32 { 32 } else { sp.version.len }
+	wl := if sp.workflow_commit.len > 64 { 64 } else { sp.workflow_commit.len }
+	dl := if sp.deps_digest.len > 128 { 128 } else { sp.deps_digest.len }
+	total := 66 + vl + wl + dl
+	mut b := []u8{len: total, cap: total}
+	b[0] = `P`
+	b[1] = `R`
+	b[2] = `O`
+	b[3] = `1`
+	put_u64_be_p(mut b, 4, sp.seed)
+	put_u64_be_p(mut b, 12, sp.requested)
+	put_u64_be_p(mut b, 20, sp.staged)
+	put_u64_be_p(mut b, 28, sp.p0)
+	put_u64_be_p(mut b, 36, sp.p1)
+	put_u64_be_p(mut b, 44, sp.p2)
+	put_u64_be_p(mut b, 52, sp.p3)
+	put_u16_be_p(mut b, 60, u16(vl))
+	put_u16_be_p(mut b, 62, u16(wl))
+	put_u16_be_p(mut b, 64, u16(dl))
+	mut off := 66
+	for i := 0; i < vl; i++ {
+		b[off + i] = sp.version[i]
+	}
+	off += vl
+	for i := 0; i < wl; i++ {
+		b[off + i] = sp.workflow_commit[i]
+	}
+	off += wl
+	for i := 0; i < dl; i++ {
+		b[off + i] = sp.deps_digest[i]
+	}
+	return b
+}
+
+fn decode_run_prov(raw []u8) !StoredRunProv {
+	if raw.len < 66 || raw[0] != `P` || raw[1] != `R` || raw[2] != `O` || raw[3] != `1` {
+		return errors.new_literal(err_verify_failed, .corrupt, 'invalid run provenance record')
+	}
+	vl := int(get_u16_be_p(raw, 60))
+	wl := int(get_u16_be_p(raw, 62))
+	dl := int(get_u16_be_p(raw, 64))
+	if vl > 32 || wl > 64 || dl > 128 || raw.len != 66 + vl + wl + dl {
+		return errors.new_literal(err_verify_failed, .corrupt, 'corrupt run provenance lengths')
+	}
+	return StoredRunProv{
+		seed:            get_u64_be_p(raw, 4)
+		requested:       get_u64_be_p(raw, 12)
+		staged:          get_u64_be_p(raw, 20)
+		p0:              get_u64_be_p(raw, 28)
+		p1:              get_u64_be_p(raw, 36)
+		p2:              get_u64_be_p(raw, 44)
+		p3:              get_u64_be_p(raw, 52)
+		version:         owned_str_from_bytes_range(raw, 66, vl)
+		workflow_commit: owned_str_from_bytes_range(raw, 66 + vl, wl)
+		deps_digest:     owned_str_from_bytes_range(raw, 66 + vl + wl, dl)
+		owned:           true
 	}
 }
 
@@ -662,7 +891,10 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		p99 = sum.p99
 	}
 
-	// Persist run metadata in sender store so verify can assemble radoxv.run.v1.
+	// Persist run metadata (RUN1) and bound producer/profile provenance (PRO1) atomically
+	// in the sender store so verify can distinguish producer vs verifier identity.
+	bi := edge_demo.build_info()
+	pp0, pp1, pp2, pp3 := profile_sha256_words(prof)
 	meta_k := make_meta_key(key_tag_run_meta)
 	meta_v := encode_run_meta(StoredRunMeta{
 		seed:                seed
@@ -674,14 +906,33 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		p99_us:              p99
 		peak_bytes:          peak_bytes
 	})
+	prov_k := make_meta_key(key_tag_run_prov)
+	prov_v := encode_run_prov(StoredRunProv{
+		seed:            seed
+		requested:       count
+		staged:          staged
+		p0:              pp0
+		p1:              pp1
+		p2:              pp2
+		p3:              pp3
+		version:         bi.version
+		workflow_commit: bi.workflow_commit
+		deps_digest:     bi.deps_digest
+	})
 	defer {
 		unsafe {
 			meta_k.free()
 			meta_v.free()
+			prov_k.free()
+			prov_v.free()
 		}
 	}
 	mut mtx := store.begin(&ctx, tx_opts) or { return map_p_err(err, err_storage_failed) }
 	mtx.put(meta_k, meta_v) or {
+		mtx.destroy()
+		return map_p_err(err, err_storage_failed)
+	}
+	mtx.put(prov_k, prov_v) or {
 		mtx.destroy()
 		return map_p_err(err, err_storage_failed)
 	}
@@ -1746,8 +1997,9 @@ pub fn consume_run(receiver_dir string, prof &Profile, durability pages.Durabili
 	wd0, wd1, wd2, wd3 := hash_buckets(win_buckets, late_cnt)
 
 	// Verify against incremental live streaming digest persisted during reception (Rev-M2),
+	// distinguishing .not_checked (e.g. external-broker consume) from .matched and .mismatch,
 	// plus capture inbox logical digest to bind StoredWinMeta against stale replay (Adv-C4).
-	mut recon_ok := true
+	mut recon_status := ReconstructStatus.not_checked
 	mut itx := store.begin(&ctx, ro_opts) or { return map_p_err(err, err_storage_failed) }
 	inbox_dig := outbox.compute_inbox_logical_digest(mut itx) or {
 		itx.destroy()
@@ -1767,14 +2019,18 @@ pub fn consume_run(receiver_dir string, prof &Profile, durability pages.Durabili
 			return err
 		}
 		if sd.count == processed {
-			recon_ok = sd.late_count == late_cnt && sd.sd0 == wd0 && sd.sd1 == wd1
-				&& sd.sd2 == wd2 && sd.sd3 == wd3
+			if sd.late_count == late_cnt && sd.sd0 == wd0 && sd.sd1 == wd1 && sd.sd2 == wd2
+				&& sd.sd3 == wd3 {
+				recon_status = .matched
+			} else {
+				recon_status = .mismatch
+			}
 		}
 	}
 	sw_res.destroy()
 	itx.rollback() or { errors.destroy_error(err) }
 	itx.destroy()
-	if !recon_ok {
+	if recon_status == .mismatch {
 		return errors.new_literal(err_window_failed, .conflict, 'streaming window digest disagreed with post-reopen reconstructed state')
 	}
 
@@ -1785,7 +2041,7 @@ pub fn consume_run(receiver_dir string, prof &Profile, durability pages.Durabili
 		windows_emitted: u64(win_buckets.len)
 		late_events:     late_cnt
 		applied_bound:   inbox_dig.count
-		oracle_matched:  oracle_ok && recon_ok
+		oracle_matched:  oracle_ok && recon_status != .mismatch
 		wd0:             wd0
 		wd1:             wd1
 		wd2:             wd2
@@ -1824,7 +2080,8 @@ pub fn consume_run(receiver_dir string, prof &Profile, durability pages.Durabili
 		windows_emitted:       u64(win_buckets.len)
 		late_events:           late_cnt
 		oracle_matched:        oracle_ok
-		reconstructed_matched: recon_ok
+		reconstructed_matched: recon_status == .matched
+		reconstruct_status:    recon_status
 		telemetry:             tel
 		wd0:                   wd0
 		wd1:                   wd1
@@ -1833,10 +2090,29 @@ pub fn consume_run(receiver_dir string, prof &Profile, durability pages.Durabili
 	}
 }
 
+fn validate_optional_bom_commit(s string) ! {
+	if s.len > 128 {
+		return errors.new_literal(err_invalid_args, .invalid_input, 'bom_commit exceeds 128 bytes')
+	}
+	for i := 0; i < s.len; i++ {
+		c := s[i]
+		if c < 0x21 || c > 0x7e {
+			return errors.new_literal(err_invalid_args, .invalid_input, 'bom_commit contains non-printable or whitespace bytes')
+		}
+	}
+}
+
 // verify_run validates sender and receiver store parity, 0 pending/reconciling counts,
 // exact logical identity-ordered SHA-256 digest match, and builds the radoxv.run.v1 manifest.
 pub fn verify_run(sender_dir string, receiver_dir string, prof &Profile, durability pages.DurabilityMode) !RunManifest {
+	return verify_run_with_bom(sender_dir, receiver_dir, prof, durability, '')
+}
+
+// verify_run_with_bom executes verify_run while optionally recording the consumer-supplied
+// distribution BOM commit (defaults to 'unknown' when empty).
+pub fn verify_run_with_bom(sender_dir string, receiver_dir string, prof &Profile, durability pages.DurabilityMode, consumer_bom_commit string) !RunManifest {
 	prof.validate()!
+	validate_optional_bom_commit(consumer_bom_commit)!
 	if sender_dir == '' || receiver_dir == '' {
 		return errors.new_literal(err_invalid_args, .invalid_input, 'verify requires both sender_dir and receiver_dir')
 	}
@@ -1881,15 +2157,25 @@ pub fn verify_run(sender_dir string, receiver_dir string, prof &Profile, durabil
 	}
 
 	// Read sender states, run metadata, and logical digest.
-	mut stx := s_store.begin(ctx, ro_opts) or { return map_p_err(err, err_storage_failed) }
+	mut stx := &storage.Transaction{}
+	unsafe {
+		*stx = s_store.begin(ctx, ro_opts) or {
+			free(stx)
+			return map_p_err(err, err_storage_failed)
+		}
+	}
 	defer {
 		stx.destroy()
+		unsafe { free(stx) }
 	}
-	s_counts := outbox.count_event_states(mut stx) or { return map_p_err(err, err_verify_failed) }
-	s_dig := outbox.compute_outbox_logical_digest(mut stx) or {
+	s_counts := outbox.count_event_states(mut *stx) or {
+		return map_p_err(err, err_verify_failed)
+	}
+	s_dig := outbox.compute_outbox_logical_digest(mut *stx) or {
 		return map_p_err(err, err_verify_failed)
 	}
 	mut rmeta := StoredRunMeta{}
+	mut has_run_meta := false
 	rm_k := make_meta_key(key_tag_run_meta)
 	mut rm_res := stx.get(rm_k) or {
 		unsafe { rm_k.free() }
@@ -1901,8 +2187,35 @@ pub fn verify_run(sender_dir string, receiver_dir string, prof &Profile, durabil
 			rm_res.destroy()
 			return err
 		}
+		has_run_meta = true
 	}
 	rm_res.destroy()
+
+	mut rprov := &StoredRunProv{}
+	defer {
+		rprov.destroy()
+		unsafe { free(rprov) }
+	}
+	mut has_producer_prov := false
+	rp_k := make_meta_key(key_tag_run_prov)
+	mut rp_res := stx.get(rp_k) or {
+		unsafe { rp_k.free() }
+		return map_p_err(err, err_verify_failed)
+	}
+	unsafe { rp_k.free() }
+	if rp_res.is_found() {
+		unsafe {
+			*rprov = decode_run_prov(rp_res.value_view()) or {
+				rp_res.destroy()
+				return err
+			}
+		}
+		if has_run_meta && rprov.seed == rmeta.seed && rprov.requested == rmeta.requested
+			&& rprov.staged == rmeta.staged {
+			has_producer_prov = true
+		}
+	}
+	rp_res.destroy()
 	stx.rollback() or { errors.destroy_error(err) }
 
 	// Read receiver receipt count, actual persisted domain records, window metadata, and logical digest.
@@ -1985,37 +2298,72 @@ pub fn verify_run(sender_dir string, receiver_dir string, prof &Profile, durabil
 		&& wmeta.id0 == l0 && wmeta.id1 == l1 && wmeta.id2 == l2 && wmeta.id3 == l3
 	ep := probe_energy_source()
 	bi := edge_demo.build_info()
+	vp0, vp1, vp2, vp3 := profile_sha256_words(prof)
+	profile_matched := has_producer_prov && rprov.p0 == vp0 && rprov.p1 == vp1 && rprov.p2 == vp2
+		&& rprov.p3 == vp3
+	build_matched := has_producer_prov && rprov.version == bi.version
+		&& rprov.workflow_commit == bi.workflow_commit && rprov.deps_digest == bi.deps_digest
+	eff_bom := if consumer_bom_commit != '' {
+		consumer_bom_commit.clone()
+	} else {
+		'unknown'.clone()
+	}
 
 	return RunManifest{
-		schema:              bi.manifest_schema
-		version:             bi.version
-		v_version:           bi.v_version
-		bom_commit:          bi.bom_commit
-		profile_name:        prof.profile_name.clone()
-		streams:             prof.streams
-		payload_bytes:       prof.payload_bytes
-		late_policy:         prof.late_policy.clone()
-		seed:                rmeta.seed
-		rejected_pre_commit: rmeta.rejected_pre_commit
-		pending:             s_counts.pending
-		confirmed:           s_counts.confirmed
-		applied:             applied
-		reconciling:         s_counts.inflight
-		late_events:         wmeta.late_events
-		windows_emitted:     wmeta.windows_emitted
-		oracle_matched:      win_oracle_ok
-		digest_matched:      dig_match
-		p50_us:              rmeta.p50_us
-		p95_us:              rmeta.p95_us
-		p99_us:              rmeta.p99_us
-		peak_bytes:          rmeta.peak_bytes
-		has_energy_source:   ep.has_source
-		energy_source:       if ep.has_source { ep.source_tag.clone() } else { '' }
-		ld0:                 l0
-		ld1:                 l1
-		ld2:                 l2
-		ld3:                 l3
-		owned:               true
+		schema:                   bi.manifest_schema
+		version:                  bi.version
+		v_version:                bi.v_version
+		workflow_commit:          bi.workflow_commit
+		deps_digest:              bi.deps_digest
+		bom_commit:               eff_bom
+		profile_name:             prof.profile_name.clone()
+		streams:                  prof.streams
+		payload_bytes:            prof.payload_bytes
+		late_policy:              prof.late_policy.clone()
+		run_meta_present:         has_run_meta
+		producer_recorded:        has_producer_prov
+		producer_version:         if has_producer_prov { rprov.version.clone() } else { ''.clone() }
+		producer_workflow_commit: if has_producer_prov {
+			rprov.workflow_commit.clone()
+		} else {
+			''.clone()
+		}
+		producer_deps_digest:     if has_producer_prov {
+			rprov.deps_digest.clone()
+		} else {
+			''.clone()
+		}
+		profile_matched:          profile_matched
+		build_matched:            build_matched
+		seed:                     rmeta.seed
+		rejected_pre_commit:      rmeta.rejected_pre_commit
+		pending:                  s_counts.pending
+		confirmed:                s_counts.confirmed
+		applied:                  applied
+		reconciling:              s_counts.inflight
+		late_events:              wmeta.late_events
+		windows_emitted:          wmeta.windows_emitted
+		oracle_matched:           win_oracle_ok
+		digest_matched:           dig_match
+		p50_us:                   rmeta.p50_us
+		p95_us:                   rmeta.p95_us
+		p99_us:                   rmeta.p99_us
+		peak_bytes:               rmeta.peak_bytes
+		has_energy_source:        ep.has_source
+		energy_source:            if ep.has_source { ep.source_tag.clone() } else { '' }
+		ld0:                      l0
+		ld1:                      l1
+		ld2:                      l2
+		ld3:                      l3
+		pp0:                      if has_producer_prov { rprov.p0 } else { u64(0) }
+		pp1:                      if has_producer_prov { rprov.p1 } else { u64(0) }
+		pp2:                      if has_producer_prov { rprov.p2 } else { u64(0) }
+		pp3:                      if has_producer_prov { rprov.p3 } else { u64(0) }
+		vp0:                      vp0
+		vp1:                      vp1
+		vp2:                      vp2
+		vp3:                      vp3
+		owned:                    true
 	}
 }
 
@@ -2060,6 +2408,8 @@ pub fn format_manifest_json(m &RunManifest) string {
 		*b = strings.new_builder(1024)
 	}
 	dig_hex := m.logical_digest_hex()
+	vp_hex := m.verifier_profile_digest_hex()
+	pp_hex := if m.producer_recorded { m.producer_profile_digest_hex() } else { '' }
 	b.write_string('{\n')
 	b.write_string('  "schema": "')
 	write_json_escaped(b, m.schema)
@@ -2067,9 +2417,55 @@ pub fn format_manifest_json(m &RunManifest) string {
 	write_json_escaped(b, m.version)
 	b.write_string('",\n  "v_version": "')
 	write_json_escaped(b, m.v_version)
+	b.write_string('",\n  "workflow_commit": "')
+	write_json_escaped(b, m.workflow_commit)
+	b.write_string('",\n  "deps_digest": "')
+	write_json_escaped(b, m.deps_digest)
 	b.write_string('",\n  "bom_commit": "')
 	write_json_escaped(b, m.bom_commit)
-	b.write_string('",\n  "profile": {\n    "name": "')
+	b.write_string('",\n  "run_meta_present": ')
+	b.write_string(if m.run_meta_present { 'true' } else { 'false' })
+	b.write_string(',\n  "provenance": {\n    "producer_recorded": ')
+	b.write_string(if m.producer_recorded { 'true' } else { 'false' })
+	b.write_string(',\n    "producer_version": ')
+	if m.producer_recorded {
+		b.write_u8(`"`)
+		write_json_escaped(b, m.producer_version)
+		b.write_u8(`"`)
+	} else {
+		b.write_string('null')
+	}
+	b.write_string(',\n    "producer_workflow_commit": ')
+	if m.producer_recorded {
+		b.write_u8(`"`)
+		write_json_escaped(b, m.producer_workflow_commit)
+		b.write_u8(`"`)
+	} else {
+		b.write_string('null')
+	}
+	b.write_string(',\n    "producer_deps_digest": ')
+	if m.producer_recorded {
+		b.write_u8(`"`)
+		write_json_escaped(b, m.producer_deps_digest)
+		b.write_u8(`"`)
+	} else {
+		b.write_string('null')
+	}
+	b.write_string(',\n    "producer_profile_sha256": ')
+	if m.producer_recorded {
+		b.write_u8(`"`)
+		b.write_string(pp_hex)
+		b.write_u8(`"`)
+	} else {
+		b.write_string('null')
+	}
+	b.write_string(',\n    "verifier_profile_sha256": "')
+	b.write_string(vp_hex)
+	b.write_string('",\n    "profile_matched": ')
+	b.write_string(if m.profile_matched { 'true' } else { 'false' })
+	b.write_string(',\n    "build_matched": ')
+	b.write_string(if m.build_matched { 'true' } else { 'false' })
+	b.write_string('\n  },\n  "profile": {\n    "name": "')
 	write_json_escaped(b, m.profile_name)
 	b.write_string('",\n    "streams": ')
 	write_u64_builder(b, u64(m.streams))
@@ -2119,6 +2515,10 @@ pub fn format_manifest_json(m &RunManifest) string {
 	out := b.str()
 	unsafe {
 		dig_hex.free()
+		vp_hex.free()
+		if pp_hex.len > 0 {
+			pp_hex.free()
+		}
 		b.free()
 		free(b)
 	}
