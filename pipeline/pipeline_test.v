@@ -5,6 +5,7 @@ import base.errors
 import edge_demo.outbox
 import os
 import storage
+import math
 
 fn unlink_file_pl(dir string, name string) {
 	p := '${dir}${os.path_separator}${name}'
@@ -765,4 +766,80 @@ fn test_provenance_integrity_missing_meta_profile_mismatch_and_not_checked_recon
 	assert str_has_sub(js_nm, '"run_meta_present": false')
 	assert str_has_sub(js_nm, '"producer_recorded": false')
 	assert str_has_sub(js_nm, '"producer_version": null')
+}
+
+fn test_latency_inserted_only_sampling_and_run1_run2_compat() ! {
+	tmp := os.temp_dir()
+	s_dir := '${tmp}${os.path_separator}edge_pl_lat_s'
+	r_dir := '${tmp}${os.path_separator}edge_pl_lat_r'
+	defer {
+		cleanup_dir_pl(s_dir)
+		cleanup_dir_pl(r_dir)
+		unsafe {
+			s_dir.free()
+			r_dir.free()
+		}
+	}
+	cleanup_dir_pl(s_dir)
+	cleanup_dir_pl(r_dir)
+
+	mut prof := load_profile('profiles/lab.toml')!
+	defer {
+		prof.destroy()
+	}
+
+	// 1. Fresh run: all 8 events inserted -> sample_count == 8, peak_pending_bytes == peak_bytes > 0.
+	p1 := produce_run(s_dir, &prof, 41, 8, .fsync_data, 0)!
+	assert p1.staged == 8
+	assert p1.sample_count == 8
+	assert p1.latency_scope == latency_scope_inserted
+	assert p1.peak_bytes > 0
+	assert p1.peak_pending_bytes == p1.peak_bytes
+
+	// 2. Idempotent duplicate re-run with identical seed over populated store:
+	// duplicates MUST NOT enter lat_us (sample_count == 0, p50 == 0), while peak_bytes
+	// still observes the live pending quota instead of dropping to 0.
+	p2 := produce_run(s_dir, &prof, 41, 8, .fsync_data, 0)!
+	assert p2.staged == 0
+	assert p2.sample_count == 0
+	assert p2.p50_us == 0.0 && p2.p95_us == 0.0 && p2.p99_us == 0.0
+	assert p2.peak_bytes == p1.peak_bytes
+	assert p2.peak_pending_bytes == p1.peak_bytes
+
+	// 3. Verify JSON exposes additive sample_count, scope, and peak_pending_bytes alongside peak_bytes.
+	_ = relay_run(s_dir, r_dir, &prof, .fsync_data, 0, 0, 0)!
+	mut man := verify_run(s_dir, r_dir, &prof, .fsync_data)!
+	defer {
+		man.destroy()
+	}
+	assert man.sample_count == 0
+	assert man.peak_pending_bytes == p1.peak_bytes
+	js := format_manifest_json(&man)
+	defer {
+		unsafe { js.free() }
+	}
+	assert str_has_sub(js, '"sample_count": 0')
+	assert str_has_sub(js, '"scope": "inserted_stage_commit_excl_maintenance"')
+	assert str_has_sub(js, '"peak_pending_bytes": ')
+
+	// 4. Backward compatibility: legacy 68-byte RUN1 record decodes cleanly alongside 76-byte RUN2.
+	mut legacy_run1 := []u8{len: 68, cap: 68}
+	defer {
+		unsafe { legacy_run1.free() }
+	}
+	legacy_run1[0] = `R`
+	legacy_run1[1] = `U`
+	legacy_run1[2] = `N`
+	legacy_run1[3] = `1`
+	put_u64_be_p(mut legacy_run1, 4, 99)
+	put_u64_be_p(mut legacy_run1, 12, 10)
+	put_u64_be_p(mut legacy_run1, 20, 10)
+	put_u64_be_p(mut legacy_run1, 28, 0)
+	put_u64_be_p(mut legacy_run1, 36, math.f64_bits(1.5))
+	put_u64_be_p(mut legacy_run1, 44, math.f64_bits(2.5))
+	put_u64_be_p(mut legacy_run1, 52, math.f64_bits(3.5))
+	put_u64_be_p(mut legacy_run1, 60, 2560)
+	dec1 := decode_run_meta(legacy_run1)!
+	assert dec1.seed == 99 && dec1.staged == 10 && dec1.peak_bytes == 2560
+	assert !dec1.has_sample_count && dec1.sample_count == 0
 }

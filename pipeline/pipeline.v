@@ -44,6 +44,9 @@ const key_tag_run_prov = u8(0x35)
 // Controlled out-of-order watermark lag (1500 ms matches generate_observation jitter ceiling).
 const watermark_ooo_lag_ns = i64(1_500_000_000)
 
+// latency_scope_inserted documents the exact measurement boundary of produce_run latencies.
+pub const latency_scope_inserted = 'inserted_stage_commit_excl_maintenance'
+
 // ProduceReport summarizes a deterministic produce run.
 pub struct ProduceReport {
 pub:
@@ -51,10 +54,13 @@ pub:
 	requested           u64
 	staged              u64
 	rejected_pre_commit u64
+	sample_count        u64
+	latency_scope       string
 	p50_us              f64
 	p95_us              f64
 	p99_us              f64
 	peak_bytes          u64
+	peak_pending_bytes  u64
 	elapsed_ms          f64
 }
 
@@ -130,10 +136,13 @@ pub:
 	windows_emitted          u64
 	oracle_matched           bool
 	digest_matched           bool
+	sample_count             u64
+	latency_scope            string
 	p50_us                   f64
 	p95_us                   f64
 	p99_us                   f64
 	peak_bytes               u64
+	peak_pending_bytes       u64
 	has_energy_source        bool
 	energy_source            string
 mut:
@@ -281,6 +290,8 @@ struct StoredRunMeta {
 	requested           u64
 	staged              u64
 	rejected_pre_commit u64
+	sample_count        u64
+	has_sample_count    bool
 	p50_us              f64
 	p95_us              f64
 	p99_us              f64
@@ -288,11 +299,11 @@ struct StoredRunMeta {
 }
 
 fn encode_run_meta(m StoredRunMeta) []u8 {
-	mut b := []u8{len: 68, cap: 68}
+	mut b := []u8{len: 76, cap: 76}
 	b[0] = `R`
 	b[1] = `U`
 	b[2] = `N`
-	b[3] = `1`
+	b[3] = `2`
 	put_u64_be_p(mut b, 4, m.seed)
 	put_u64_be_p(mut b, 12, m.requested)
 	put_u64_be_p(mut b, 20, m.staged)
@@ -301,11 +312,14 @@ fn encode_run_meta(m StoredRunMeta) []u8 {
 	put_u64_be_p(mut b, 44, math.f64_bits(m.p95_us))
 	put_u64_be_p(mut b, 52, math.f64_bits(m.p99_us))
 	put_u64_be_p(mut b, 60, m.peak_bytes)
+	put_u64_be_p(mut b, 68, m.sample_count)
 	return b
 }
 
 fn decode_run_meta(raw []u8) !StoredRunMeta {
-	if raw.len != 68 || raw[0] != `R` || raw[1] != `U` || raw[2] != `N` || raw[3] != `1` {
+	is_v1 := raw.len == 68 && raw[0] == `R` && raw[1] == `U` && raw[2] == `N` && raw[3] == `1`
+	is_v2 := raw.len == 76 && raw[0] == `R` && raw[1] == `U` && raw[2] == `N` && raw[3] == `2`
+	if !is_v1 && !is_v2 {
 		return errors.new_literal(err_verify_failed, .corrupt, 'invalid run metadata record')
 	}
 	p50 := math.f64_from_bits(get_u64_be_p(raw, 36))
@@ -320,6 +334,8 @@ fn decode_run_meta(raw []u8) !StoredRunMeta {
 		requested:           get_u64_be_p(raw, 12)
 		staged:              get_u64_be_p(raw, 20)
 		rejected_pre_commit: get_u64_be_p(raw, 28)
+		sample_count:        if is_v2 { get_u64_be_p(raw, 68) } else { u64(0) }
+		has_sample_count:    is_v2
 		p50_us:              p50
 		p95_us:              p95
 		p99_us:              p99
@@ -846,11 +862,11 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		tx.destroy()
 		unsafe { payload.free() }
 
+		if q_live.pending_bytes > peak_bytes {
+			peak_bytes = q_live.pending_bytes
+		}
 		if sr == .inserted {
 			staged++
-			if q_live.pending_bytes > peak_bytes {
-				peak_bytes = q_live.pending_bytes
-			}
 		}
 		if cut == 2 {
 			// Forced stop AFTER producer commit, BEFORE claim!
@@ -858,7 +874,7 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		}
 
 		t1 := mono.now_ns()
-		if lat_us.len < sample_cap {
+		if sr == .inserted && lat_us.len < sample_cap {
 			dt := if t1 >= t0 { t1 - t0 } else { u64(0) }
 			lat_us << f64(dt) / 1000.0
 		}
@@ -891,7 +907,9 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		p99 = sum.p99
 	}
 
-	// Persist run metadata (RUN1) and bound producer/profile provenance (PRO1) atomically
+	sample_count := u64(lat_us.len)
+
+	// Persist run metadata (RUN2) and bound producer/profile provenance (PRO1) atomically
 	// in the sender store so verify can distinguish producer vs verifier identity.
 	bi := edge_demo.build_info()
 	pp0, pp1, pp2, pp3 := profile_sha256_words(prof)
@@ -901,6 +919,8 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		requested:           count
 		staged:              staged
 		rejected_pre_commit: rejected
+		sample_count:        sample_count
+		has_sample_count:    true
 		p50_us:              p50
 		p95_us:              p95
 		p99_us:              p99
@@ -954,10 +974,13 @@ pub fn produce_run(store_dir string, prof &Profile, seed u64, count u64, durabil
 		requested:           count
 		staged:              staged
 		rejected_pre_commit: rejected
+		sample_count:        sample_count
+		latency_scope:       latency_scope_inserted
 		p50_us:              p50
 		p95_us:              p95
 		p99_us:              p99
 		peak_bytes:          peak_bytes
+		peak_pending_bytes:  peak_bytes
 		elapsed_ms:          elapsed_ms
 	}
 }
@@ -2345,10 +2368,13 @@ pub fn verify_run_with_bom(sender_dir string, receiver_dir string, prof &Profile
 		windows_emitted:          wmeta.windows_emitted
 		oracle_matched:           win_oracle_ok
 		digest_matched:           dig_match
+		sample_count:             rmeta.sample_count
+		latency_scope:            latency_scope_inserted
 		p50_us:                   rmeta.p50_us
 		p95_us:                   rmeta.p95_us
 		p99_us:                   rmeta.p99_us
 		peak_bytes:               rmeta.peak_bytes
+		peak_pending_bytes:       rmeta.peak_bytes
 		has_energy_source:        ep.has_source
 		energy_source:            if ep.has_source { ep.source_tag.clone() } else { '' }
 		ld0:                      l0
@@ -2495,8 +2521,14 @@ pub fn format_manifest_json(m &RunManifest) string {
 	write_f64_builder(b, m.p95_us)
 	b.write_string(',\n    "p99": ')
 	write_f64_builder(b, m.p99_us)
-	b.write_string('\n  },\n  "peak_bytes": ')
+	b.write_string(',\n    "sample_count": ')
+	write_u64_builder(b, m.sample_count)
+	b.write_string(',\n    "scope": "')
+	write_json_escaped(b, m.latency_scope)
+	b.write_string('"\n  },\n  "peak_bytes": ')
 	write_u64_builder(b, m.peak_bytes)
+	b.write_string(',\n  "peak_pending_bytes": ')
+	write_u64_builder(b, m.peak_pending_bytes)
 	b.write_string(',\n  "energy_source": ')
 	if m.has_energy_source && m.energy_source != '' {
 		b.write_u8(`"`)
