@@ -213,7 +213,7 @@ fn test_deterministic_replay_digest_oracle_and_reconstruction() ! {
 	assert m1.build_matched
 	assert str_has_sub(js, '"schema": "radoxv.run.v1"')
 	assert str_has_sub(js, '"v_version": "0.5.3"')
-	assert str_has_sub(js, '"workflow_commit": "4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2"')
+	assert str_has_sub(js, '"workflow_commit": "5309d4f66dfa646bd35dd25fee7a138ee4770799"')
 	assert str_has_sub(js, '"bom_commit": "unknown"')
 	assert str_has_sub(js, '"run_meta_present": true')
 	assert str_has_sub(js, '"profile_matched": true')

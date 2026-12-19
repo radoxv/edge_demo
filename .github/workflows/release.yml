@@ -12,6 +12,6 @@ permissions:
 
 jobs:
   release:
-    uses: radoxv/.github/.github/workflows/v-library-release.yml@4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2 # v1.0.6
+    uses: radoxv/.github/.github/workflows/v-library-release.yml@5309d4f66dfa646bd35dd25fee7a138ee4770799 # v1.0.7
     with:
       attach_drift_evidence: true

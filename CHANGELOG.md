@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.2.0
+
 ### Added
 
 - `edge_demo` (`edge_demo.v`, `tools/compute_deps_digest.py`): separate `pinned_workflow_commit` from runtime consumer `bom_commit`, add optional compile-time `build_deps_digest` (`$d('edge_deps_digest', 'unknown')`) and deterministic `tools/compute_deps_digest.py` + unit tests.

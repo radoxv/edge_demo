@@ -7,13 +7,13 @@ module edge_demo
 import base.errors
 
 // version matches v.mod.
-pub const version = '0.1.2'
+pub const version = '0.2.0'
 
 // pinned_v_version matches .v-version.
 pub const pinned_v_version = '0.5.3'
 
 // pinned_workflow_commit matches the pinned shared CI/release workflow commit SHA.
-pub const pinned_workflow_commit = '4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2'
+pub const pinned_workflow_commit = '5309d4f66dfa646bd35dd25fee7a138ee4770799'
 
 // pinned_bom_commit is a deprecated compatibility alias of pinned_workflow_commit.
 // A library source file cannot pin a future distribution BOM commit; pass the consumer
