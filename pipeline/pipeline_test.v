@@ -205,9 +205,18 @@ fn test_deterministic_replay_digest_oracle_and_reconstruction() ! {
 	}
 	assert d1 == d2
 	assert w1 == w2
+	assert c1.reconstruct_status == .matched
+	assert m1.run_meta_present
+	assert m1.producer_recorded
+	assert m1.profile_matched
+	assert m1.build_matched
 	assert str_has_sub(js, '"schema": "radoxv.run.v1"')
 	assert str_has_sub(js, '"v_version": "0.5.3"')
-	assert str_has_sub(js, '"bom_commit": "4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2"')
+	assert str_has_sub(js, '"workflow_commit": "4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2"')
+	assert str_has_sub(js, '"bom_commit": "unknown"')
+	assert str_has_sub(js, '"run_meta_present": true')
+	assert str_has_sub(js, '"profile_matched": true')
+	assert str_has_sub(js, '"build_matched": true')
 	if !m1.has_energy_source {
 		assert str_has_sub(js, '"energy_source": null')
 	}
@@ -634,4 +643,126 @@ fn test_torn_obs_payload_and_corrupt_store_records_fail_closed() ! {
 		assert errors.code_of(err) == err_verify_failed
 		errors.destroy_error(err)
 	}
+}
+
+fn test_provenance_integrity_missing_meta_profile_mismatch_and_not_checked_reconstruct() ! {
+	tmp := os.temp_dir()
+	s_dir := '${tmp}${os.path_separator}edge_pl_prov_s'
+	r_dir := '${tmp}${os.path_separator}edge_pl_prov_r'
+	defer {
+		cleanup_dir_pl(s_dir)
+		cleanup_dir_pl(r_dir)
+		unsafe {
+			s_dir.free()
+			r_dir.free()
+		}
+	}
+	cleanup_dir_pl(s_dir)
+	cleanup_dir_pl(r_dir)
+
+	mut prof := load_profile('profiles/lab.toml')!
+	defer {
+		prof.destroy()
+	}
+	_ = produce_run(s_dir, &prof, 41, 10, .fsync_data, 0)!
+	_ = relay_run(s_dir, r_dir, &prof, .fsync_data, 0, 0, 0)!
+
+	ctx := bctx.background()
+	rw_opts := storage.TxOptions{
+		access:     .read_write
+		isolation:  .snapshot_isolation
+		durability: .fsync_data
+	}
+
+	// 1. Removing streaming digest key simulates external-broker consume: offline consume
+	// MUST report .not_checked and reconstructed_matched == false (never silently true!).
+	{
+		mut rst := storage.open_file(r_dir, prof.store_config(.fsync_data))!
+		defer {
+			rst.close() or { errors.destroy_error(err) }
+			rst.destroy()
+		}
+		mut tx := rst.begin(&ctx, rw_opts)!
+		defer {
+			tx.destroy()
+		}
+		sk := make_meta_key(key_tag_stream_win)
+		defer {
+			unsafe { sk.free() }
+		}
+		tx.delete(sk)!
+		_ = tx.commit()!
+	}
+	c_nc := consume_run(r_dir, &prof, .fsync_data, 0, 0, 0, 0, false)!
+	assert c_nc.oracle_matched
+	assert c_nc.reconstruct_status == .not_checked
+	assert !c_nc.reconstructed_matched
+
+	// 2. Runtime consumer --bom-commit is recorded cleanly; whitespace/control bytes fail closed.
+	mut m_bom := verify_run_with_bom(s_dir, r_dir, &prof, .fsync_data, '41fda62f453ea936ca1753de58ae71637ce2e967')!
+	defer {
+		m_bom.destroy()
+	}
+	assert m_bom.bom_commit == '41fda62f453ea936ca1753de58ae71637ce2e967'
+	assert m_bom.run_meta_present && m_bom.producer_recorded && m_bom.profile_matched
+		&& m_bom.build_matched
+	if mut bad_bom := verify_run_with_bom(s_dir, r_dir, &prof, .fsync_data, 'bad bom') {
+		bad_bom.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_args
+		errors.destroy_error(err)
+	}
+
+	// 3. Verifying with a different profile detects profile_matched == false and distinct SHA-256.
+	mut prof_alt := prof
+	prof_alt.owned = false
+	prof_alt.window_size_ms = prof.window_size_ms + 1000
+	mut m_alt := verify_run(s_dir, r_dir, &prof_alt, .fsync_data)!
+	defer {
+		m_alt.destroy()
+	}
+	assert m_alt.producer_recorded
+	assert !m_alt.profile_matched
+	pp_hex := m_alt.producer_profile_digest_hex()
+	vp_hex := m_alt.verifier_profile_digest_hex()
+	defer {
+		unsafe {
+			pp_hex.free()
+			vp_hex.free()
+		}
+	}
+	assert pp_hex != vp_hex
+
+	// 4. Missing RUN1 metadata (e.g. crash cut 2 before final metadata commit) sets run_meta_present=false.
+	{
+		mut sst := storage.open_file(s_dir, prof.store_config(.fsync_data))!
+		defer {
+			sst.close() or { errors.destroy_error(err) }
+			sst.destroy()
+		}
+		mut tx := sst.begin(&ctx, rw_opts)!
+		defer {
+			tx.destroy()
+		}
+		mk := make_meta_key(key_tag_run_meta)
+		defer {
+			unsafe { mk.free() }
+		}
+		tx.delete(mk)!
+		_ = tx.commit()!
+	}
+	mut m_nometa := verify_run(s_dir, r_dir, &prof, .fsync_data)!
+	defer {
+		m_nometa.destroy()
+	}
+	assert !m_nometa.run_meta_present
+	assert !m_nometa.producer_recorded
+	js_nm := format_manifest_json(&m_nometa)
+	defer {
+		unsafe { js_nm.free() }
+	}
+	assert str_has_sub(js_nm, '"run_meta_present": false')
+	assert str_has_sub(js_nm, '"producer_recorded": false')
+	assert str_has_sub(js_nm, '"producer_version": null')
 }

@@ -74,6 +74,7 @@ fn run_cli(args []string) ! {
 	mut sender_dir := ''
 	mut receiver_dir := ''
 	mut broker_spec := ''
+	mut bom_commit := ''
 	mut seed := u64(41)
 	mut count := u64(0)
 	mut expect_count := u64(0)
@@ -103,6 +104,7 @@ fn run_cli(args []string) ! {
 				'--sender' { sender_dir = val }
 				'--receiver' { receiver_dir = val }
 				'--broker' { broker_spec = val }
+				'--bom-commit' { bom_commit = val }
 				'--seed' { seed = parse_u64_arg(val)! }
 				'--count' { count = parse_u64_arg(val)! }
 				'--expect' { expect_count = parse_u64_arg(val)! }
@@ -152,12 +154,13 @@ fn run_cli(args []string) ! {
 			r_dir := if store_dir.len > 0 { store_dir } else { receiver_dir }
 			rep := pipeline.consume_run(r_dir, &prof, .fsync_data, broker_port, expect_count,
 				cut, max_receipts, collector_down)!
-			line := 'consume OK processed=${rep.events_processed} windows=${rep.windows_emitted} late=${rep.late_events} oracle=${rep.oracle_matched}'
+			line := 'consume OK processed=${rep.events_processed} windows=${rep.windows_emitted} late=${rep.late_events} oracle=${rep.oracle_matched} reconstructed=${rep.reconstruct_status}'
 			println(line)
 			unsafe { line.free() }
 		}
 		'verify' {
-			mut man := pipeline.verify_run(sender_dir, receiver_dir, &prof, .fsync_data)!
+			mut man := pipeline.verify_run_with_bom(sender_dir, receiver_dir, &prof, .fsync_data,
+				bom_commit)!
 			defer {
 				man.destroy()
 			}

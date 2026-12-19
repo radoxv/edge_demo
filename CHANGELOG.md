@@ -5,6 +5,15 @@ All notable changes to `radoxv/edge_demo` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `edge_demo` (`edge_demo.v`, `tools/compute_deps_digest.py`): separate `pinned_workflow_commit` from runtime consumer `bom_commit`, add optional compile-time `build_deps_digest` (`$d('edge_deps_digest', 'unknown')`) and deterministic `tools/compute_deps_digest.py` + unit tests.
+- `edge_demo.pipeline` & `cmd/edge/main.v`: persist producer build/profile provenance (`PRO1`) alongside `RUN1`, expose `run_meta_present`, `provenance` (`producer_*`, `profile_matched`, `build_matched`), tri-state `ReconstructStatus` (`not_checked`/`matched`/`mismatch`) so unchecked offline runs never report `reconstructed_matched = true`, and runtime `--bom-commit <ref>` on `edge verify`.
+- `Makefile` & `tests/restart_driver.py`: add `make restart-check` and `make test-tools`; harden `restart_driver.py` with explicit fail-closed `--broker embedded|mosquitto`, `--vmodules`, global/per-subprocess timeouts, `require()` checks immune to `python3 -O`, `recv_bin` coverage on cut 1, and `run_meta_present` verification.
+- `README.md`: replace the partial dependency snippet with a copyable verified ecosystem BOM bootstrap block (`41fda62`).
+
 ## 0.1.2
 
 ### Fixed

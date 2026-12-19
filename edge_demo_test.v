@@ -6,7 +6,9 @@ fn test_build_info_and_error_range() ! {
 	bi := build_info()
 	assert bi.version == version
 	assert bi.v_version == pinned_v_version
-	assert bi.bom_commit == pinned_bom_commit
+	assert bi.workflow_commit == pinned_workflow_commit
+	assert bi.deps_digest == build_deps_digest
+	assert bi.bom_commit == 'unknown'
 	assert bi.manifest_schema == manifest_schema
 
 	validate_error_range(260000)!

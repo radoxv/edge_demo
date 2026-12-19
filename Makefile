@@ -15,7 +15,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) cmd examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test fmt vet lsan tsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance restart-check test-tools check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -121,7 +121,13 @@ drift-gate: bridge-provenance vmod-shim
 bridge-provenance:
 	sha256sum -c --quiet tools/drift/bridges/drift_v/PROVENANCE.sha256
 
-check: check-imports check-docs ext-probe fmt vet test lsan tsan lint drift-check drift-gate bridge-provenance
+test-tools:
+	python3 -m unittest discover -s tools -v
+
+restart-check: vmod-shim
+	V='$(V)' python3 tests/restart_driver.py --broker embedded --vmodules '$(VMODULES_PATH)'
+
+check: check-imports check-docs ext-probe fmt vet test test-tools lsan tsan lint drift-check drift-gate bridge-provenance
 
 package:
 	tools/package.sh edge_demo '$(VERSION)' '$(EPOCH)' '$(OUT)' $(if $(BIN),'$(BIN)')

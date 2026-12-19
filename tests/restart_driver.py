@@ -9,6 +9,7 @@ loopback broker otherwise.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,12 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(cond: bool, msg: str) -> None:
+    """Enforce trial invariants even when Python runs with -O."""
+    if not cond:
+        raise RuntimeError(msg)
 
 
 def decode_vbi(buf: bytes, start: int) -> tuple[int, int] | None:
@@ -315,9 +322,11 @@ class PythonMqtt5Broker:
         self._thread.join(timeout=3.0)
 
 
-def start_broker(work_dir: Path) -> tuple[str, int, object]:
-    mosq = shutil.which("mosquitto")
-    if mosq:
+def start_broker(work_dir: Path, mode: str) -> tuple[str, int, object]:
+    if mode == "mosquitto":
+        mosq = shutil.which("mosquitto")
+        require(mosq is not None, "requested --broker mosquitto, but 'mosquitto' binary was not found in PATH")
+        assert mosq is not None
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -343,8 +352,16 @@ def start_broker(work_dir: Path) -> tuple[str, int, object]:
             except OSError:
                 time.sleep(0.05)
         proc.terminate()
-    broker = PythonMqtt5Broker()
-    return "embedded-python-mqtt5", broker.port, broker
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=3)
+        raise RuntimeError(f"mosquitto failed to accept loopback connections on port {port}")
+    if mode == "embedded":
+        broker = PythonMqtt5Broker()
+        return "embedded-python-mqtt5", broker.port, broker
+    raise RuntimeError(f"unsupported broker mode: {mode!r} (expected 'embedded' or 'mosquitto')")
 
 
 def stop_broker(kind: str, handle: object) -> None:
@@ -356,21 +373,24 @@ def stop_broker(kind: str, handle: object) -> None:
         handle.stop()
 
 
-def build_binaries(out_dir: Path) -> dict[str, Path]:
+def build_binaries(out_dir: Path, vmodules_override: str | None = None) -> dict[str, Path]:
     v_bin = os.environ.get("V") or "v"
     shim = ROOT / ".build" / "vmodules"
     shim.mkdir(parents=True, exist_ok=True)
     link = shim / "edge_demo"
     if not link.exists():
         link.symlink_to(ROOT)
-    vmodules = os.pathsep.join([str(shim), str(ROOT.parent), str(Path.home() / ".vmodules")])
+    if vmodules_override:
+        vmodules = os.pathsep.join([str(shim), vmodules_override])
+    else:
+        vmodules = os.pathsep.join([str(shim), str(ROOT.parent), str(Path.home() / ".vmodules")])
     env = dict(os.environ, V_C_ERROR_BUG_REPORT_DISABLED="1", VMODULES=vmodules)
 
     bins: dict[str, Path] = {}
     for mode, extra in (("default", []), ("none", ["-gc", "none"])):
         target = out_dir / f"edge_gc_{mode}"
         cmd = [v_bin, *extra, "-o", str(target), str(ROOT / "cmd" / "edge")]
-        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True, timeout=120)
         bins[mode] = target
     return bins
 
@@ -400,6 +420,7 @@ def run_verify(
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     return json.loads(proc.stdout)
 
@@ -473,31 +494,35 @@ def run_trial(
         p = subprocess.run(
             [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
              "--profile", str(profile), "--cut", "1"],
-            cwd=ROOT, capture_output=True, text=True,
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
         )
-        assert p.returncode == 99, f"cut 1 expected exit 99, got {p.returncode}: {p.stderr}"
-        # Initialize empty receiver via verify? Run relay (0 pending) + verify -> 0 effects!
+        require(p.returncode == 99, f"cut 1 expected exit 99, got {p.returncode}: {p.stderr}")
+        # Exercise recv_bin on the receiver/verify side so all 4 GC pairs cover both binaries.
         subprocess.run(
-            [str(sender_bin), "relay", "--store", str(s_dir), "--receiver", str(r_dir),
+            [str(recv_bin), "relay", "--store", str(s_dir), "--receiver", str(r_dir),
              "--profile", str(profile)],
-            cwd=ROOT, check=True, capture_output=True, text=True,
+            cwd=ROOT, check=True, capture_output=True, text=True, timeout=30,
         )
-        man = run_verify(sender_bin, s_dir, r_dir, profile)
-        assert man["counts"]["applied"] == 0 and man["counts"]["confirmed"] == 0 and man["counts"]["pending"] == 0
+        man = run_verify(recv_bin, s_dir, r_dir, profile)
+        require(
+            man["counts"]["applied"] == 0 and man["counts"]["confirmed"] == 0 and man["counts"]["pending"] == 0,
+            f"cut 1 expected 0 effects, got {man}",
+        )
+        require(man["run_meta_present"] is False, f"cut 1 should have run_meta_present=False, got {man}")
         return
 
     if cut == 2:
         p = subprocess.run(
             [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
              "--profile", str(profile), "--cut", "2"],
-            cwd=ROOT, capture_output=True, text=True,
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
         )
-        assert p.returncode == 99, f"cut 2 expected exit 99, got {p.returncode}"
+        require(p.returncode == 99, f"cut 2 expected exit 99, got {p.returncode}")
     else:
         subprocess.run(
             [str(sender_bin), "produce", "--seed", "41", "--count", "1", "--store", str(s_dir),
              "--profile", str(profile)],
-            cwd=ROOT, check=True, capture_output=True, text=True,
+            cwd=ROOT, check=True, capture_output=True, text=True, timeout=30,
         )
 
     if cut == 3:
@@ -505,9 +530,9 @@ def run_trial(
         p = subprocess.run(
             [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
              "--profile", str(profile), "--cut", "3"],
-            cwd=ROOT, capture_output=True, text=True,
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
         )
-        assert p.returncode == 99, f"cut 3 expected exit 99, got {p.returncode}"
+        require(p.returncode == 99, f"cut 3 expected exit 99, got {p.returncode}")
 
     elif cut in (4, 5):
         # Start receiver with --cut 4 or --cut 5, wait for SUBSCRIBE readiness, then sender relay.
@@ -526,7 +551,7 @@ def run_trial(
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             rx_rc = rx_proc.wait(timeout=10)
-            assert rx_rc == 99, f"cut {cut} consumer expected exit 99, got {rx_rc}: {rx_proc.stderr.read()}"
+            require(rx_rc == 99, f"cut {cut} consumer expected exit 99, got {rx_rc}: {rx_proc.stderr.read()}")
         finally:
             terminate_proc(tx_proc)
             terminate_proc(rx_proc)
@@ -544,10 +569,10 @@ def run_trial(
             p = subprocess.run(
                 [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
                  "--profile", str(profile), "--cut", "6"],
-                cwd=ROOT, capture_output=True, text=True,
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
             )
-            assert p.returncode == 99, f"cut 6 expected exit 99, got {p.returncode}"
-            assert rx_proc.wait(timeout=10) == 0
+            require(p.returncode == 99, f"cut 6 expected exit 99, got {p.returncode}")
+            require(rx_proc.wait(timeout=10) == 0, "cut 6 receiver exited non-zero")
         finally:
             terminate_proc(rx_proc)
 
@@ -555,13 +580,15 @@ def run_trial(
         p2 = subprocess.run(
             [str(sender_bin), "relay", "--store", str(s_dir), "--broker", broker_arg,
              "--profile", str(profile)],
-            cwd=ROOT, check=True, capture_output=True, text=True,
+            cwd=ROOT, check=True, capture_output=True, text=True, timeout=30,
         )
-        assert "delivered=0" in p2.stdout, f"cut 6 restart re-sent event: {p2.stdout}"
+        require("delivered=0" in p2.stdout, f"cut 6 restart re-sent event: {p2.stdout}")
         man = run_verify(sender_bin, s_dir, r_dir, profile)
-        assert man["counts"]["applied"] == 1 and man["counts"]["confirmed"] == 1
-        assert man["counts"]["pending"] == 0 and man["counts"]["reconciling"] == 0
-        assert man["digest_matched"] is True
+        require(man["counts"]["applied"] == 1 and man["counts"]["confirmed"] == 1, f"cut 6 counts: {man}")
+        require(man["counts"]["pending"] == 0 and man["counts"]["reconciling"] == 0, f"cut 6 pending: {man}")
+        require(man["digest_matched"] is True, f"cut 6 digest mismatch: {man}")
+        require(man["run_meta_present"] is True, f"cut 6 expected run_meta_present=True: {man}")
+        require(man["provenance"]["profile_matched"] is True, f"cut 6 profile_matched: {man}")
         return
 
     # Recovery phase for cuts 2, 3, 4, 5 (including full-receiver max_receipts=1)!
@@ -578,26 +605,53 @@ def run_trial(
              "--profile", str(profile)],
             cwd=ROOT, check=True, capture_output=True, text=True, timeout=15,
         )
-        assert rx_rec.wait(timeout=10) == 0, f"recovery consumer failed: {rx_rec.stderr.read()}"
-        assert "confirmed=1" in tx_rec.stdout, f"expected confirmed=1 on recovery: {tx_rec.stdout}"
+        require(rx_rec.wait(timeout=10) == 0, f"recovery consumer failed: {rx_rec.stderr.read()}")
+        require("confirmed=1" in tx_rec.stdout, f"expected confirmed=1 on recovery: {tx_rec.stdout}")
     finally:
         terminate_proc(rx_rec)
 
     man = run_verify(sender_bin, s_dir, r_dir, profile)
-    assert man["counts"]["applied"] == 1, f"cut {cut} expected applied=1, got {man}"
-    assert man["counts"]["confirmed"] == 1, f"cut {cut} expected confirmed=1, got {man}"
-    assert man["counts"]["pending"] == 0, f"cut {cut} expected pending=0, got {man}"
-    assert man["counts"]["reconciling"] == 0, f"cut {cut} expected reconciling=0, got {man}"
-    assert man["digest_matched"] is True, f"cut {cut} digest mismatch: {man}"
+    require(man["counts"]["applied"] == 1, f"cut {cut} expected applied=1, got {man}")
+    require(man["counts"]["confirmed"] == 1, f"cut {cut} expected confirmed=1, got {man}")
+    require(man["counts"]["pending"] == 0, f"cut {cut} expected pending=0, got {man}")
+    require(man["counts"]["reconciling"] == 0, f"cut {cut} expected reconciling=0, got {man}")
+    require(man["digest_matched"] is True, f"cut {cut} digest mismatch: {man}")
+    if cut == 2:
+        require(man["run_meta_present"] is False, f"cut 2 crashed before RUN1 commit, expected run_meta_present=False: {man}")
+    else:
+        require(man["run_meta_present"] is True, f"cut {cut} expected run_meta_present=True: {man}")
+        require(man["provenance"]["profile_matched"] is True, f"cut {cut} expected profile_matched=True: {man}")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-process crash/restart verification matrix for radoxv/edge_demo.")
+    parser.add_argument(
+        "--broker",
+        choices=("embedded", "mosquitto"),
+        default="embedded",
+        help="Explicit loopback MQTT 5.0 broker backend (fail-closed if unavailable; default: embedded).",
+    )
+    parser.add_argument(
+        "--vmodules",
+        default=None,
+        help="Optional explicit isolated VMODULES search path (avoids implicit ROOT.parent sibling checkouts).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Global wall-clock budget in seconds for the full 30-trial matrix (default: 300).",
+    )
+    args = parser.parse_args()
+
+    t_suite_start = time.monotonic()
+    deadline = t_suite_start + args.timeout
     profile = ROOT / "profiles" / "lab.toml"
     with tempfile.TemporaryDirectory(prefix="edge_restart_driver_") as td:
         tmp = Path(td)
-        bins = build_binaries(tmp / "bin")
-        broker_kind, broker_port, broker_handle = start_broker(tmp)
-        print(f"[restart_driver] broker={broker_kind} port={broker_port}")
+        bins = build_binaries(tmp / "bin", vmodules_override=args.vmodules)
+        broker_kind, broker_port, broker_handle = start_broker(tmp, args.broker)
+        print(f"[restart_driver] broker={broker_kind} port={broker_port} timeout={args.timeout:.0f}s")
         try:
             combos = [
                 ("default", "default"),
@@ -617,6 +671,8 @@ def main() -> None:
             total = 0
             for s_gc, r_gc in combos:
                 for label, cut, mr in scenarios:
+                    require(time.monotonic() < deadline, f"global restart_driver timeout ({args.timeout}s) exceeded before {label}")
+                    t0 = time.monotonic()
                     trial_dir = tmp / f"{s_gc}_{r_gc}_{label}"
                     trial_dir.mkdir(parents=True, exist_ok=True)
                     run_trial(
@@ -631,10 +687,15 @@ def main() -> None:
                         mr,
                     )
                     total += 1
-                    print(f"  PASS [{total:02d}/30] sender={s_gc:<7} recv={r_gc:<7} {label}")
+                    print(
+                        f"  PASS [{total:02d}/30] sender={s_gc:<7} recv={r_gc:<7} "
+                        f"broker={broker_kind} dt={time.monotonic() - t0:.2f}s {label}"
+                    )
 
             # Regression test for Rev-C1 / Adv-M17: external-broker multi-process consume
             # exceeding max_versions_per_key (128) MUST vacuum/checkpoint cleanly + full consume/verify!
+            require(time.monotonic() < deadline, "global restart_driver timeout exceeded before bulk_140")
+            t_bulk = time.monotonic()
             bulk_dir = tmp / "bulk_140_broker"
             bulk_s = bulk_dir / "sender"
             bulk_r = bulk_dir / "receiver"
@@ -643,7 +704,7 @@ def main() -> None:
             subprocess.run(
                 [str(bins["none"]), "produce", "--seed", "41", "--count", "140",
                  "--store", str(bulk_s), "--profile", str(profile)],
-                cwd=ROOT, check=True, capture_output=True, text=True,
+                cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
             )
             prev_seq = current_sub_seq(broker_kind, broker_handle, "edge/events/+")
             rx_bulk = subprocess.Popen(
@@ -658,42 +719,58 @@ def main() -> None:
                      "--profile", str(profile)],
                     cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
                 )
-                assert rx_bulk.wait(timeout=30) == 0, f"bulk consumer failed: {rx_bulk.stderr.read()}"
+                require(rx_bulk.wait(timeout=30) == 0, f"bulk consumer failed: {rx_bulk.stderr.read()}")
             finally:
                 terminate_proc(rx_bulk)
             # Run offline window consume + strict verify (without --allow-unconsumed)!
-            subprocess.run(
+            c_bulk = subprocess.run(
                 [str(bins["none"]), "consume", "--store", str(bulk_r), "--profile", str(profile)],
-                cwd=ROOT, check=True, capture_output=True, text=True,
+                cwd=ROOT, check=True, capture_output=True, text=True, timeout=60,
+            )
+            require(
+                "reconstructed=not_checked" in c_bulk.stdout,
+                f"external-broker offline consume must report reconstructed=not_checked, got: {c_bulk.stdout}",
             )
             bulk_man = run_verify(bins["none"], bulk_s, bulk_r, profile, allow_unconsumed=False)
-            assert bulk_man["counts"]["applied"] == 140
-            assert bulk_man["counts"]["confirmed"] == 140
-            assert bulk_man["counts"]["pending"] == 0
-            assert bulk_man["oracle_matched"] is True
-            assert bulk_man["digest_matched"] is True
-            print("  PASS [29/30] sender=none    recv=none    external_broker_140_events_vacuum_and_strict_verify")
+            require(bulk_man["counts"]["applied"] == 140, f"bulk applied: {bulk_man}")
+            require(bulk_man["counts"]["confirmed"] == 140, f"bulk confirmed: {bulk_man}")
+            require(bulk_man["counts"]["pending"] == 0, f"bulk pending: {bulk_man}")
+            require(bulk_man["oracle_matched"] is True, f"bulk oracle: {bulk_man}")
+            require(bulk_man["digest_matched"] is True, f"bulk digest: {bulk_man}")
+            require(bulk_man["run_meta_present"] is True, f"bulk run_meta_present: {bulk_man}")
+            require(bulk_man["provenance"]["profile_matched"] is True, f"bulk profile_matched: {bulk_man}")
+            print(
+                f"  PASS [29/30] sender=none    recv=none    broker={broker_kind} "
+                f"dt={time.monotonic() - t_bulk:.2f}s external_broker_140_events_vacuum_and_strict_verify"
+            )
 
             # Verify fail-closed CLI validation rejects non-loopback broker hosts (even on live port!)
             # and out-of-range --cut with exact diagnostics and zero side effects.
+            t_neg = time.monotonic()
             bad_host = subprocess.run(
                 [str(bins["none"]), "relay", "--store", str(bulk_s),
                  "--broker", f"10.0.0.1:{broker_port}", "--profile", str(profile)],
-                cwd=ROOT, capture_output=True, text=True,
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
             )
-            assert bad_host.returncode == 1, f"expected rc=1 for non-loopback host, got {bad_host.returncode}"
-            assert "broker host must be 127.0.0.1" in bad_host.stderr, f"unexpected stderr: {bad_host.stderr}"
+            require(bad_host.returncode == 1, f"expected rc=1 for non-loopback host, got {bad_host.returncode}")
+            require("broker host must be 127.0.0.1" in bad_host.stderr, f"unexpected stderr: {bad_host.stderr}")
             bad_cut_store = tmp / "bad_cut_store"
             bad_cut = subprocess.run(
                 [str(bins["none"]), "produce", "--seed", "41", "--count", "1",
                  "--store", str(bad_cut_store), "--profile", str(profile), "--cut", "7"],
-                cwd=ROOT, capture_output=True, text=True,
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
             )
-            assert bad_cut.returncode == 1, f"expected rc=1 for --cut 7, got {bad_cut.returncode}"
-            assert "cut must be in range 0..6" in bad_cut.stderr, f"unexpected stderr: {bad_cut.stderr}"
-            assert not bad_cut_store.exists(), "invalid --cut must not create store directory"
-            print("  PASS [30/30] cli            fail-closed  reject_non_loopback_broker_and_invalid_cut")
-            print(f"[restart_driver] ALL 30 multi-process trials PASSED (broker={broker_kind})")
+            require(bad_cut.returncode == 1, f"expected rc=1 for --cut 7, got {bad_cut.returncode}")
+            require("cut must be in range 0..6" in bad_cut.stderr, f"unexpected stderr: {bad_cut.stderr}")
+            require(not bad_cut_store.exists(), "invalid --cut must not create store directory")
+            print(
+                f"  PASS [30/30] cli            fail-closed  broker={broker_kind} "
+                f"dt={time.monotonic() - t_neg:.2f}s reject_non_loopback_broker_and_invalid_cut"
+            )
+            print(
+                f"[restart_driver] ALL 30 multi-process trials PASSED "
+                f"(broker={broker_kind}, elapsed={time.monotonic() - t_suite_start:.2f}s)"
+            )
         finally:
             stop_broker(broker_kind, broker_handle)
 
