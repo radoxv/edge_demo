@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Require 55% line coverage per executable library and CLI source file in Linux CI.
+
 ## 0.2.0
 
 ### Added
